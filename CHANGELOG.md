@@ -5,6 +5,14 @@
 ## [Unreleased]
 
 ### Added
+- **Меню Execute закрыто до паритета:** Build → Rebuild All (`F12`,
+  как в Dev-C++), Build → Clean и Build → Syntax Check, плюс те же
+  три пункта в контекстном меню редактора. Ядро получило режимы
+  `RunMode::{Rebuild, Clean, SyntaxCheck}`: `make clean all`,
+  `make clean` и прямая компиляция первого юнита с `-fsyntax-only`.
+  CLI повторяет меню: `devcpp build --rebuild`,
+  `devcpp build --clean` и `devcpp check`. Многоцелевые режимы идут
+  без `-j`, иначе `make clean all` гонится сам с собой.
 - **Tool Manager в GUI.** Меню Tools строится из `config.tools`; Tools →
   Configure Tools… открывает редактор (Name / Command / Arguments /
   Directory / «Show console window»), правки сразу пишутся в
@@ -43,13 +51,23 @@
 - `ensure_search` игнорировал чекбоксы (`regex_enabled(false)`,
   `case-sensitive(false)` были захардкожены).
 - `apply_font(family, size)` игнорировал остальные поля `EditorConfig`.
+- `make -j N clean all` в одном процессе строит цели в неопределённом
+  порядке: Rebuild All мог решить, что всё актуально, пока clean ещё не
+  удалил артефакты. Многоцелевые режимы теперь идут без `-j`.
+
+### Changed
+- `devcpp build --clean` теперь означает «только очистить» (Clean в
+  оригинале), а не «собрать с нуля»; прежнее поведение — `--rebuild`.
+- Статус завершения джоба для Clean/Syntax Check говорит
+  «Build succeeded/failed», панель пока не различает вид джоба.
 
 ### Documents
-- `docs/adr/13-tool-manager-and-formatting.md` — решение, последствия,
-  альтернативы, результаты проверок.
-- Обновлены `README.md` (шорткаты, счётчик тестов 103, таблицы компонентов
-  и крейтов), `docs/adr/README.md` (индекс 01–13),
+- `docs/adr/14-execute-menu-rebuild-clean-syntax-check.md` — решение,
+  последствия, альтернативы, результаты проверок.
+- Обновлены `README.md` (шорткаты, счётчик тестов 111, таблицы компонентов
+  и крейтов), `docs/adr/README.md` (индекс 01–14),
   `crates/devcpp-core/README.md` (модуль `format`),
-  `crates/devcpp-gtk/README.md` (lib-таргет, пробы, состав модулей).
+  `crates/devcpp-gtk/README.md` (lib-таргет, пробы, состав модулей),
+  `crates/devcpp-cli/README.md` (флаги `build`, команда `check`).
 
 [Unreleased]: https://github.com/Githab-capibara/Dev-Cpp/compare

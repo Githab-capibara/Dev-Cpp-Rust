@@ -96,6 +96,12 @@ pub enum RunMode {
     BuildAndRun,
     /// Build, then start the program under GDB.
     BuildAndDebug,
+    /// `make clean` then a full build: Dev-C++'s "Rebuild All".
+    Rebuild,
+    /// `make clean` only: Dev-C++'s "Clean".
+    Clean,
+    /// Compile a single file to `/dev/null`: Dev-C++'s "Syntax Check".
+    SyntaxCheck,
 }
 
 /// Starts a build job for `project`.
@@ -128,11 +134,23 @@ pub fn start(project: &Project, mode: RunMode) -> Result<BuildJob, BuildError> {
 
         let make_cmd = "make";
 
+        // A syntax check never reaches make: the compiler is invoked
+        // directly on one file, so there is no target to ask for.
+        if mode == RunMode::SyntaxCheck {
+            let ok = syntax_check(&project, &tx);
+            let _ = tx.send(BuildMessage::Finished(ok));
+            return;
+        }
+
         let mut cmd = Command::new(make_cmd);
-        cmd.arg("-f")
-            .arg(&makefile)
-            .arg("-j")
-            .arg(num_jobs().to_string())
+        cmd.arg("-f").arg(&makefile);
+        // Goals given together are built in an unspecified order under -j,
+        // and a rebuild must not race its own clean: multi-goal modes run
+        // serially, exactly like Dev-C++'s `make -f ... clean all`.
+        if make_targets(mode).len() == 1 {
+            cmd.arg("-j").arg(num_jobs().to_string());
+        }
+        cmd.args(make_targets(mode))
             .current_dir(project.directory())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -316,6 +334,94 @@ fn num_jobs() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get())
 }
 
+/// The `make` targets a run mode asks for.
+///
+/// Dev-C++'s Execute menu maps onto make targets: a plain build runs
+/// `all`, Rebuild All wipes the tree first (`clean all`) and Clean stops
+/// after removing the objects. A syntax check invokes the compiler
+/// directly and so asks for no target at all.
+#[must_use]
+fn make_targets(mode: RunMode) -> &'static [&'static str] {
+    match mode {
+        RunMode::BuildOnly | RunMode::BuildAndRun | RunMode::BuildAndDebug => &["all"],
+        RunMode::Rebuild => &["clean", "all"],
+        RunMode::Clean => &["clean"],
+        RunMode::SyntaxCheck => &[],
+    }
+}
+
+/// Compiles the active unit to `/dev/null` to check syntax without linking.
+///
+/// Dev-C++'s Syntax Check compiles the current editor file with
+/// `-fsyntax-only`; here the same flags the Makefile uses are passed
+/// explicitly, because the project is not the caller of the build.
+///
+/// Returns whether the compiler accepted the file; its diagnostics still
+/// reach the output panel as lines and diagnostics either way.
+fn syntax_check(project: &Project, tx: &Sender<BuildMessage>) -> bool {
+    let _ = tx.send(BuildMessage::Phase(BuildPhase::Preparing));
+    let dir = project.directory();
+    // Dev-C++ checks the first unit of the project, which for a single-file
+    // project is the file the user is editing.
+    let Some(unit) = project.units.first() else {
+        let _ = tx.send(BuildMessage::Error("no source file to check".to_string()));
+        return false;
+    };
+    let is_cpp = unit.compile_cpp.unwrap_or(project.options.use_gpp);
+    let compiler = if is_cpp {
+        &project.options.cpp_compiler_cmd
+    } else {
+        &project.options.compiler_cmd
+    };
+    let mut cmd = Command::new(compiler);
+    cmd.arg("-fsyntax-only")
+        .arg("-Wall")
+        .current_dir(&dir)
+        .arg(&unit.file_name)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = tx.send(BuildMessage::Error(format!("cannot start compiler: {e}")));
+            return false;
+        }
+    };
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let tx_out = tx.clone();
+    let tx_err = tx.clone();
+    let h_out = std::thread::spawn(move || {
+        if let Some(out) = stdout {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                let _ = tx_out.send(BuildMessage::Line(line.clone()));
+                if let Some(d) = diagnostics::parse_line(&line) {
+                    let _ = tx_out.send(BuildMessage::Diagnostic(d));
+                }
+            }
+        }
+    });
+    let h_err = std::thread::spawn(move || {
+        if let Some(err) = stderr {
+            for line in BufReader::new(err).lines().map_while(Result::ok) {
+                let _ = tx_err.send(BuildMessage::Line(line.clone()));
+                if let Some(d) = diagnostics::parse_line(&line) {
+                    let _ = tx_err.send(BuildMessage::Diagnostic(d));
+                }
+            }
+        }
+    });
+    let status = child.wait();
+    let _ = h_out.join();
+    let _ = h_err.join();
+    if !matches!(status, Ok(s) if s.success()) {
+        let _ = tx.send(BuildMessage::Error("syntax check failed".to_string()));
+        return false;
+    }
+    true
+}
+
 /// Returns the directory of the project's executable.
 #[must_use]
 pub fn binary_dir(project: &Project) -> PathBuf {
@@ -439,5 +545,115 @@ mod tests {
         }
         assert!(!success);
         assert!(saw_diag, "expected an error diagnostic");
+    }
+
+    /// Drains a finished build job into its outcome and log.
+    fn drain(job: &BuildJob) -> (bool, Vec<String>, Vec<String>) {
+        let mut ok = false;
+        let mut lines = Vec::new();
+        let mut errors = Vec::new();
+        while let Ok(message) = job.recv() {
+            match message {
+                BuildMessage::Line(l) => lines.push(l),
+                BuildMessage::Error(e) => errors.push(e),
+                BuildMessage::Finished(finished) => {
+                    ok = finished;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        (ok, lines, errors)
+    }
+
+    /// The Execute-menu modes map onto the make targets Dev-C++ uses.
+    #[test]
+    fn make_targets_matches_devcpp_execute_menu() {
+        assert_eq!(
+            make_targets(RunMode::BuildOnly),
+            &["all"],
+            "Compile runs the default target"
+        );
+        assert_eq!(
+            make_targets(RunMode::BuildAndRun),
+            &["all"],
+            "Compile and Run still only builds"
+        );
+        assert_eq!(
+            make_targets(RunMode::Rebuild),
+            &["clean", "all"],
+            "Rebuild All wipes the tree before building"
+        );
+        assert_eq!(
+            make_targets(RunMode::Clean),
+            &["clean"],
+            "Clean stops after removing the objects"
+        );
+        assert!(
+            make_targets(RunMode::SyntaxCheck).is_empty(),
+            "Syntax Check invokes the compiler directly, not make"
+        );
+    }
+
+    /// A syntax check of a good file succeeds without linking.
+    #[test]
+    fn syntax_check_accepts_good_source() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("main.cpp"), "int main(){ return 0; }\n")
+            .expect("write source");
+
+        let mut project = Project::new(dir.path().join("check.dev"));
+        project.units.push(Unit {
+            file_name: "main.cpp".to_string(),
+            compile_cpp: Some(true),
+            ..Unit::default()
+        });
+
+        let job = start(&project, RunMode::SyntaxCheck).expect("start check");
+        let (ok, _, errors) = drain(&job);
+        assert!(ok, "syntax check failed: {errors:?}");
+        // No object and no binary: a syntax check must not produce output.
+        assert!(!project.executable_path().exists());
+    }
+
+    /// A syntax error fails the check and reaches the panel as a diagnostic.
+    #[test]
+    fn syntax_check_reports_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("main.cpp"), "int main(){ return zzz; }\n")
+            .expect("write source");
+
+        let mut project = Project::new(dir.path().join("bad.dev"));
+        project.units.push(Unit {
+            file_name: "main.cpp".to_string(),
+            compile_cpp: Some(true),
+            ..Unit::default()
+        });
+
+        let job = start(&project, RunMode::SyntaxCheck).expect("start check");
+        let (ok, lines, errors) = drain(&job);
+        assert!(!ok, "a broken file must fail the check");
+        assert!(
+            lines.iter().any(|l| l.contains("error:")),
+            "compiler diagnostic missing: {lines:?}"
+        );
+        assert!(errors.iter().any(|e| e.contains("syntax check failed")));
+    }
+
+    /// A project without units fails the check inside the job: the Makefile
+    /// writer rejects it before any compiler runs, and the job reports the
+    /// failure instead of pretending success.
+    #[test]
+    fn syntax_check_without_units_fails() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let project = Project::new(dir.path().join("empty.dev"));
+
+        let job = start(&project, RunMode::SyntaxCheck).expect("start check");
+        let (ok, _, errors) = drain(&job);
+        assert!(!ok, "an empty project must not report success");
+        assert!(
+            errors.iter().any(|e| e.contains("no compilable source")),
+            "unexpected errors: {errors:?}"
+        );
     }
 }

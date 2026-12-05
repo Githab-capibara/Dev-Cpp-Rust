@@ -385,7 +385,8 @@ impl Editor {
 
     /// Ctrl+Z / Ctrl+Y (and Shift+Ctrl+Z): undo/redo dispatch.
     ///
-    /// Snapshots come from [`Self::install_change_hub`] on real buffer
+    /// Snapshots come from the change hub installed in `install_change_hub`
+    /// on real buffer
     /// changes, because on Wayland typed characters often arrive as text
     /// commits, and a key controller alone would miss every insertion.
     pub fn install_undo(me: &Rc<Self>) {

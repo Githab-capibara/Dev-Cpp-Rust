@@ -37,6 +37,11 @@ cargo build --release
 # Собрать и запустить (CLI повторяет пайплайн IDE)
 ./target/release/devcpp run ./projects/hello.dev
 
+# Пересобрать с нуля, удалить артефакты, проверить синтаксис без линковки
+./target/release/devcpp build --rebuild ./projects/hello.dev
+./target/release/devcpp build --clean ./projects/hello.dev
+./target/release/devcpp check ./projects/hello.dev
+
 # Запустить IDE — с проектом или без
 ./target/release/devcpp-gtk
 ./target/release/devcpp-gtk ./projects/hello.dev
@@ -53,6 +58,7 @@ CLI покрыт интеграционными тестами на реальн
 | Комбинация | Действие |
 |------------|----------|
 | `Ctrl+F9` / `Ctrl+F10` / `Ctrl+F8` | Компиляция / Компиляция и запуск / Отладка |
+| `F12` | Пересобрать всё (Rebuild All — как в Dev-C++) |
 | `F2` | Переключить брейкпоинт |
 | `Ctrl+N` / `Ctrl+O` / `Ctrl+S` / `Shift+Ctrl+S` | Новый файл / Открыть / Сохранить / Сохранить как |
 | `Ctrl+Q` | Выход |
@@ -69,7 +75,7 @@ CLI покрыт интеграционными тестами на реальн
 ```bash
 cargo fmt --all -- --check                     # форматирование
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace                          # 103 теста (8 format + 7 find/replace + 6 tools)
+cargo test --workspace                          # 111 тестов (включая rebuild/clean/syntax check)
 ```
 
 ## Документация
@@ -77,7 +83,8 @@ cargo test --workspace                          # 103 теста (8 format + 7 f
 | Документ | О чём |
 |----------|-------|
 | [docs/design/01-architecture.md](docs/design/01-architecture.md) | Архитектура: core без GUI, GUI-слой, пайплайн сборки |
-| [docs/adr/](docs/adr/README.md) | Архитектурные решения в формате Michael Nygard (01–13) |
+| [AGENTS.md](AGENTS.md) | Правила работы: разведка через GitNexus (`impact`/`query`/`context`), гейты, авторство коммитов |
+| [docs/adr/](docs/adr/README.md) | Архитектурные решения в формате Michael Nygard (01–14) |
 | [crates/devcpp-core/README.md](crates/devcpp-core/README.md) | API ядра: проекты, сборка, диагностики, отладчик, символы |
 | [crates/devcpp-gtk/README.md](crates/devcpp-gtk/README.md) | GUI-слой: окно, редактор, панели, мастер проектов |
 | [crates/devcpp-cli/README.md](crates/devcpp-cli/README.md) | CLI: создание проектов, состояние инструментов |

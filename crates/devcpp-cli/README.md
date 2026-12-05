@@ -7,7 +7,8 @@
 | Команда | Что делает |
 |---------|------------|
 | `devcpp new <name> [--template T] [--dir D]` | Создать проект из шаблона; печатает путь к `.dev` |
-| `devcpp build <file.dev>` | Собрать проект (флаг `--clean` — с нуля) |
+| `devcpp build <file.dev>` | Собрать проект (`--rebuild` — clean+all, `--clean` — только очистить) |
+| `devcpp check <file.dev>` | Проверить синтаксис первого юнита без линковки (`-fsyntax-only`) |
 | `devcpp run <file.dev>` | Собрать и запустить (`RunMode::BuildAndRun`) |
 | `devcpp debug <file.dev>` | Собрать и запустить под GDB |
 | `devcpp info <file.dev>` | Информация о проекте: юниты, опции, версия |

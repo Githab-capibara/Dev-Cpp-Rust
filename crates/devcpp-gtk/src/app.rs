@@ -265,6 +265,9 @@ struct Ui {
 const ACCELERATORS: &[(&str, &str)] = &[
     ("build", "<Control>F9"),
     ("run", "<Control>F10"),
+    // Dev-C++ binds Rebuild to F12 (Compiling wiki); Compile and Run keep
+    // the clone's Ctrl+F9/F10 so plain F9/F10 stay free for the terminal.
+    ("rebuild", "F12"),
     ("debug", "<Control>F8"),
     ("new-file", "<Control>n"),
     ("open", "<Control>o"),
@@ -333,6 +336,27 @@ fn install_actions(app: &gtk::Application, ui: &Rc<Ui>, state: &Rc<RefCell<AppSt
     add(
         "run",
         Box::new(move || run_project_now(&ui_run, &state_run)),
+    );
+
+    let ui_rebuild = ui.clone();
+    let state_rebuild = state.clone();
+    add(
+        "rebuild",
+        Box::new(move || rebuild_project_now(&ui_rebuild, &state_rebuild)),
+    );
+
+    let ui_clean = ui.clone();
+    let state_clean = state.clone();
+    add(
+        "clean",
+        Box::new(move || clean_project_now(&ui_clean, &state_clean)),
+    );
+
+    let ui_check = ui.clone();
+    let state_check = state.clone();
+    add(
+        "check",
+        Box::new(move || syntax_check_now(&ui_check, &state_check)),
     );
 
     let ui_debug = ui.clone();
@@ -625,6 +649,12 @@ fn install_menu(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     let build_menu = gio::Menu::new();
     build_menu.append(Some("_Compile"), Some("win.build"));
     build_menu.append(Some("Compile and _Run"), Some("win.run"));
+    // Dev-C++'s Execute menu also carries Rebuild All, Clean and Syntax
+    // Check; they share the build pipeline and differ only in the make
+    // target (or, for the check, the compiler invocation).
+    build_menu.append(Some("Re_build All"), Some("win.rebuild"));
+    build_menu.append(Some("Clean"), Some("win.clean"));
+    build_menu.append(Some("S_yntax Check"), Some("win.check"));
     build_menu.append(Some("Jump to _Error"), Some("win.goto-error"));
     build_menu.append_item(&gio::MenuItem::new(None, Some("separator")));
     build_menu.append(Some("_Debug"), Some("win.debug"));
@@ -913,14 +943,19 @@ fn poll_debugger(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     });
 }
 
-fn build_project_now(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
+/// Starts a build job and pipes it into the output panel.
+///
+/// Compile, Compile and Run, Rebuild All, Clean and Syntax Check share
+/// this shape; they differ only in the run mode and the status line they
+/// show while the job runs.
+fn start_build(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, mode: RunMode, running: &str) {
     let Some(project) = state.borrow().project.clone() else {
         panels::show_error(&ui.window, "No project", "Open or create a project first.");
         return;
     };
     ui.output_panel.clear();
-    panels::set_status(&ui.statusbar, "Compiling…");
-    let job = match build::start(&project, RunMode::BuildOnly) {
+    panels::set_status(&ui.statusbar, running);
+    let job = match build::start(&project, mode) {
         Ok(job) => job,
         Err(e) => {
             panels::show_error(&ui.window, "Build failed", &e.to_string());
@@ -929,6 +964,24 @@ fn build_project_now(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     };
     state.borrow_mut().build_job = Some(job);
     poll_build(ui, state);
+}
+
+fn build_project_now(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
+    start_build(ui, state, RunMode::BuildOnly, "Compiling…");
+}
+
+fn rebuild_project_now(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
+    start_build(ui, state, RunMode::Rebuild, "Rebuilding…");
+}
+
+fn clean_project_now(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
+    start_build(ui, state, RunMode::Clean, "Cleaning…");
+}
+
+/// Checks the syntax of the active unit without linking, like Dev-C++'s
+/// Syntax Check.
+fn syntax_check_now(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
+    start_build(ui, state, RunMode::SyntaxCheck, "Checking syntax…");
 }
 
 fn poll_build(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
@@ -979,21 +1032,7 @@ fn poll_build(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
 }
 
 fn run_project_now(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
-    let Some(project) = state.borrow().project.clone() else {
-        panels::show_error(&ui.window, "No project", "Open or create a project first.");
-        return;
-    };
-    ui.output_panel.clear();
-    panels::set_status(&ui.statusbar, "Compiling…");
-    let job = match build::start(&project, RunMode::BuildAndRun) {
-        Ok(job) => job,
-        Err(e) => {
-            panels::show_error(&ui.window, "Build failed", &e.to_string());
-            return;
-        }
-    };
-    state.borrow_mut().build_job = Some(job);
-    poll_build(ui, state);
+    start_build(ui, state, RunMode::BuildAndRun, "Compiling…");
 }
 
 fn debug_project_now(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
@@ -1855,6 +1894,9 @@ fn show_context_menu(ui: &Rc<Ui>, x: f64, y: f64) {
     let menu = gio::Menu::new();
     menu.append(Some("Compile"), Some("win.build"));
     menu.append(Some("Compile and Run"), Some("win.run"));
+    menu.append(Some("Rebuild All"), Some("win.rebuild"));
+    menu.append(Some("Clean"), Some("win.clean"));
+    menu.append(Some("Syntax Check"), Some("win.check"));
     menu.append_item(&gio::MenuItem::new(None, Some("separator")));
     menu.append(Some("Toggle Breakpoint"), Some("win.toggle-breakpoint"));
     menu.append_item(&gio::MenuItem::new(None, Some("separator")));

@@ -31,9 +31,17 @@ enum Command {
     Build {
         /// Project file (.dev).
         project: PathBuf,
-        /// Rebuild everything from scratch.
+        /// Wipe the build tree first: Dev-C++'s "Rebuild All".
         #[arg(long)]
+        rebuild: bool,
+        /// Remove the build artifacts only: Dev-C++'s "Clean".
+        #[arg(long, conflicts_with = "rebuild")]
         clean: bool,
+    },
+    /// Check the syntax of the first unit without linking.
+    Check {
+        /// Project file (.dev).
+        project: PathBuf,
     },
     /// Build and run the project.
     Run {
@@ -80,18 +88,24 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
-        Command::Build { project, clean } => {
+        Command::Build {
+            project,
+            rebuild,
+            clean,
+        } => {
             let project = load(&project)?;
-            if clean {
-                std::process::Command::new("make")
-                    .arg("-f")
-                    .arg(project.makefile_name())
-                    .arg("clean")
-                    .current_dir(project.directory())
-                    .status()
-                    .ok();
-            }
-            build_and_wait(&project, RunMode::BuildOnly)
+            let mode = if rebuild {
+                RunMode::Rebuild
+            } else if clean {
+                RunMode::Clean
+            } else {
+                RunMode::BuildOnly
+            };
+            build_and_wait(&project, mode)
+        }
+        Command::Check { project } => {
+            let project = load(&project)?;
+            build_and_wait(&project, RunMode::SyntaxCheck)
         }
         Command::Run { project } => {
             let project = load(&project)?;
