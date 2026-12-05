@@ -76,6 +76,12 @@ impl ProjectPanel {
     }
 }
 
+impl Default for ProjectPanel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// The compiler output panel.
 pub struct OutputPanel {
     /// The scrolled text view holding the log.
@@ -162,6 +168,12 @@ impl OutputPanel {
             .iter()
             .find(|(l, _)| *l == line)
             .map(|(_, d)| d.clone())
+    }
+}
+
+impl Default for OutputPanel {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -304,6 +316,12 @@ impl DebugPanel {
     }
 }
 
+impl Default for DebugPanel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// The class browser panel.
 #[allow(dead_code)]
 pub struct ClassPanel {
@@ -356,6 +374,12 @@ impl ClassPanel {
             }
         }
         self.view.expand_all();
+    }
+}
+
+impl Default for ClassPanel {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

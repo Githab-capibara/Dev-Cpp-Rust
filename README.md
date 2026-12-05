@@ -5,7 +5,7 @@
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![Rust](https://img.shields.io/badge/rust-2021%20edition-orange.svg)](https://www.rust-lang.org)
 [![GTK4](https://img.shields.io/badge/GUI-GTK4%20%2B%20GtkSourceView%205-brightgreen.svg)](https://gtk.org)
-[![Tests](https://img.shields.io/badge/tests-83%20green-success.svg)](#проверки)
+[![Tests](https://img.shields.io/badge/tests-103%20green-success.svg)](#проверки)
 
 </div>
 
@@ -20,7 +20,7 @@ Embarcadero Dev-C++ 6.x: мгновенный запуск, нативный GTK
 |-----------|------------|
 | `devcpp-core` | Мозг IDE без GUI: формат `.dev`, генератор Makefile, авто-детект тулчейна, парсер диагностик GCC/Clang, отладчик GDB MI-2, индекс символов (tree-sitter), комплишн, шаблоны проектов, Tool Manager, TOML-конфиг |
 | `devcpp-cli` | Командная строка: создание проектов из шаблонов (`new`), сборка/запуск/отладка, информация о проекте и инструментах |
-| `devcpp-gtk` | Интерфейс GTK4 + GtkSourceView 5: меню, тулбар, дерево проекта, класс-браузер, редактор с вкладками (undo/redo, Find/Replace, комплишн), Compiler Output, Debug-панель, мастер «New Project», переход к ошибке кликом, открытие проекта/файла из командной строки |
+| `devcpp-gtk` | Интерфейс GTK4 + GtkSourceView 5: меню, тулбар, дерево проекта, класс-браузер, редактор с вкладками (undo/redo, Find/Replace, комплишн), Compiler Output, Debug-панель, мастер «New Project», переход к ошибке кликом, Tool Manager, форматирование исходников, открытие проекта/файла из командной строки |
 
 Ключевая идея архитектуры — см. [docs/design/01-architecture.md](docs/design/01-architecture.md).
 
@@ -60,6 +60,8 @@ CLI покрыт интеграционными тестами на реальн
 | `Ctrl+Z` / `Ctrl+Y` (`Shift+Ctrl+Z`) | Отменить / Вернуть |
 | `Ctrl+X` / `Ctrl+C` / `Ctrl+V` / `Ctrl+A` | Вырезать / Копировать / Вставить / Выделить всё |
 | `Ctrl+F` / `Ctrl+H` | Найти / Заменить (Escape закрывает панель, `Return` — следующее совпадение) |
+| `Shift+Ctrl+F` | Форматировать файл внешним форматтером (`build.formatter`, clang-format или astyle) |
+| `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Шрифт редактора: больше / меньше / сброс (сохраняется в конфиг) |
 | `Alt+F`…`Alt+H` | Меню по мнемоникам |
 
 ## Проверки
@@ -67,7 +69,7 @@ CLI покрыт интеграционными тестами на реальн
 ```bash
 cargo fmt --all -- --check                     # форматирование
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace                          # 83 теста (73 unit + 5 e2e + 5 CLI)
+cargo test --workspace                          # 103 теста (8 format + 7 find/replace + 6 tools)
 ```
 
 ## Документация
@@ -75,7 +77,7 @@ cargo test --workspace                          # 83 теста (73 unit + 5 e2e
 | Документ | О чём |
 |----------|-------|
 | [docs/design/01-architecture.md](docs/design/01-architecture.md) | Архитектура: core без GUI, GUI-слой, пайплайн сборки |
-| [docs/adr/](docs/adr/README.md) | Архитектурные решения в формате Michael Nygard (01–12) |
+| [docs/adr/](docs/adr/README.md) | Архитектурные решения в формате Michael Nygard (01–13) |
 | [crates/devcpp-core/README.md](crates/devcpp-core/README.md) | API ядра: проекты, сборка, диагностики, отладчик, символы |
 | [crates/devcpp-gtk/README.md](crates/devcpp-gtk/README.md) | GUI-слой: окно, редактор, панели, мастер проектов |
 | [crates/devcpp-cli/README.md](crates/devcpp-cli/README.md) | CLI: создание проектов, состояние инструментов |

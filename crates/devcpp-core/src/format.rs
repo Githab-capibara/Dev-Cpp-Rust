@@ -13,9 +13,10 @@ use std::process::{Command, Stdio};
 use serde::{Deserialize, Serialize};
 
 /// How the formatter is invoked.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum FormatStyle {
     /// `clang-format` with the default LLVM style.
+    #[default]
     Clang,
     /// `astyle --style=default`.
     Artistic,
@@ -46,12 +47,6 @@ impl FormatStyle {
     #[must_use]
     pub fn all() -> [FormatStyle; 2] {
         [FormatStyle::Clang, FormatStyle::Artistic]
-    }
-}
-
-impl Default for FormatStyle {
-    fn default() -> Self {
-        FormatStyle::Clang
     }
 }
 
@@ -105,8 +100,7 @@ pub fn format_source(source: &str, style: FormatStyle) -> Result<String, FormatE
             String::from_utf8_lossy(&output.stderr).trim().to_string(),
         ));
     }
-    let text =
-        String::from_utf8(output.stdout).map_err(|_| FormatError::Encoding)?;
+    let text = String::from_utf8(output.stdout).map_err(|_| FormatError::Encoding)?;
     // clang-format and astyle both end the output with a newline; keep the
     // buffer's trailing state untouched by returning exactly what they wrote.
     Ok(text)
@@ -125,7 +119,11 @@ pub fn detect(preferred: &str) -> Option<FormatStyle> {
         .into_iter()
         .find(|s| s.command() == preferred && which::which(preferred).is_ok())
         // Otherwise the first installed formatter.
-        .or_else(|| styles.into_iter().find(|s| which::which(s.command()).is_ok()))
+        .or_else(|| {
+            styles
+                .into_iter()
+                .find(|s| which::which(s.command()).is_ok())
+        })
 }
 
 #[cfg(test)]

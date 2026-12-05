@@ -16,6 +16,7 @@
 | [`completion`](src/completion.rs) | Кандидаты комплишна по позиции курсора | `completion::context_at`, `completion::candidates` |
 | [`templates`](src/templates.rs) | Шаблоны проектов Dev-C++ (5 штук) | `templates::create`, `templates::find_by_name` |
 | [`tools`](src/tools.rs) | Менеджер внешних инструментов с плейсхолдерами | `ToolManager::run`, `ToolEntry::expand_args` |
+| [`format`](src/format.rs) | Форматирование исходников через clang-format/astyle | `format::format_source`, `format::detect`, `FormatStyle` |
 | [`config`](src/config.rs) | TOML-конфиг: редактор, сборка, not-so-recent проекты | `Config::load` / `::save`, `push_recent` |
 | [`paths`](src/paths.rs) | Манипуляции путями в духе Dev-C++ | `expand_file`, `relative_path`, `change_ext` |
 

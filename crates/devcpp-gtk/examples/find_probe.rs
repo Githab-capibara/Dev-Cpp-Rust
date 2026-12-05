@@ -22,13 +22,9 @@ use gtk::prelude::*;
 
 fn main() {
     gtk::init().expect("GTK4 must initialise");
-    let index = Rc::new(RefCell::new(
-        devcpp_core::symbols::SymbolIndex::default(),
-    ));
-    let editor = devcpp_gtk::editor::Editor::new(
-        &PathBuf::from("/tmp/find_probe.cpp"),
-        Rc::clone(&index),
-    );
+    let index = Rc::new(RefCell::new(devcpp_core::symbols::SymbolIndex::default()));
+    let editor =
+        devcpp_gtk::editor::Editor::new(&PathBuf::from("/tmp/find_probe.cpp"), Rc::clone(&index));
     editor.apply_language();
     let buffer = editor.buffer();
     println!("buffer length: {}", editor.text().len());

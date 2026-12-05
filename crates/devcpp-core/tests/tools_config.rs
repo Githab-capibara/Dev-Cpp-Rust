@@ -79,7 +79,10 @@ fn missing_tool_is_reported_not_panicked() {
         }],
     };
     let err = manager.run("ghost", &ctx());
-    assert!(err.is_err(), "a missing binary must be an error, not a panic");
+    assert!(
+        err.is_err(),
+        "a missing binary must be an error, not a panic"
+    );
 }
 
 #[test]

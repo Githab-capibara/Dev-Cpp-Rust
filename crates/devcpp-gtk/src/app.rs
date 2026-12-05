@@ -280,6 +280,9 @@ const ACCELERATORS: &[(&str, &str)] = &[
     ("copy", "<Control>c"),
     ("paste", "<Control>v"),
     ("select-all", "<Control>a"),
+    ("font-larger", "<Control>plus"),
+    ("font-smaller", "<Control>minus"),
+    ("font-reset", "<Control>0"),
 ];
 
 fn install_actions(app: &gtk::Application, ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
@@ -300,7 +303,8 @@ fn install_actions(app: &gtk::Application, ui: &Rc<Ui>, state: &Rc<RefCell<AppSt
 
     // Tool Manager: one action per registered tool, plus the configurator.
     // Names are `tool.<tool name>`, so the menu and the group stay in sync.
-    for tool in state.borrow().config.tools.iter().cloned().collect::<Vec<_>>() {
+    let tools = state.borrow().config.tools.clone();
+    for tool in tools {
         let name = tool.name.clone();
         let ui_tool = ui.clone();
         let state_tool = state.clone();
@@ -517,6 +521,27 @@ fn install_actions(app: &gtk::Application, ui: &Rc<Ui>, state: &Rc<RefCell<AppSt
         Box::new(move || format_current_file(&ui_tools, &state_tools)),
     );
 
+    let ui_zoom = ui.clone();
+    let state_zoom = state.clone();
+    add(
+        "font-larger",
+        Box::new(move || adjust_font(&ui_zoom, &state_zoom, Some(1))),
+    );
+
+    let ui_unzoom = ui.clone();
+    let state_unzoom = state.clone();
+    add(
+        "font-smaller",
+        Box::new(move || adjust_font(&ui_unzoom, &state_unzoom, Some(-1))),
+    );
+
+    let ui_reset = ui.clone();
+    let state_reset = state.clone();
+    add(
+        "font-reset",
+        Box::new(move || adjust_font(&ui_reset, &state_reset, None)),
+    );
+
     let ui_goto = ui.clone();
     let state_goto = state.clone();
     add(
@@ -611,6 +636,14 @@ fn install_menu(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     debug_menu.append(Some("_Step"), Some("win.debug-step"));
     debug_menu.append(Some("Ne_xt"), Some("win.debug-next"));
     menu.append_submenu(Some("De_bug"), &debug_menu);
+
+    let view_menu = gio::Menu::new();
+    let font_menu = gio::Menu::new();
+    font_menu.append(Some("Font _Larger"), Some("win.font-larger"));
+    font_menu.append(Some("Font _Smaller"), Some("win.font-smaller"));
+    font_menu.append(Some("_Reset Font"), Some("win.font-reset"));
+    view_menu.append_submenu(Some("Editor _Font"), &font_menu);
+    menu.append_submenu(Some("_View"), &view_menu);
 
     let tools_menu = gio::Menu::new();
     for tool in &state.borrow().config.tools {
@@ -1428,6 +1461,9 @@ fn index_for(project: &Project) -> SymbolIndex {
     SymbolIndex::build(&files)
 }
 
+/// Refreshes the Tool Manager list from the current tool set.
+type ToolListRefresher = Rc<dyn Fn(&[devcpp_core::tools::ToolEntry])>;
+
 /// Formats the active editor buffer with the configured formatter.
 ///
 /// Dev-C++ ships AStyle and would fail the action when it is missing; here the
@@ -1469,6 +1505,33 @@ fn format_current_file(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     }
 }
 
+/// Increases / decreases the editor font, or resets it to the default.
+///
+/// Dev-C++ `Source/TDevCustomMainForm.pas` exposes "insert font", "delete
+/// font" and "reset font" in the editor options; the clone keeps the same
+/// step (1 pt per press, floor 6, ceiling 48) and persists via config save.
+fn adjust_font(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, delta: Option<i16>) {
+    let editors = {
+        let mut app_state = state.borrow_mut();
+        let current = app_state.config.editor.font_size;
+        let next = match delta {
+            Some(delta) => (current as i16 + delta).clamp(6, 48) as u16,
+            None => devcpp_core::config::EditorConfig::default().font_size,
+        };
+        app_state.config.editor.font_size = next;
+        app_state.editors.clone()
+    };
+    let cfg = state.borrow().config.editor.clone();
+    for editor in &editors {
+        editor.apply_editor_config(&cfg);
+    }
+    if let Err(e) = state.borrow().config.save() {
+        panels::show_error(&ui.window, "Cannot save settings", &e.to_string());
+        return;
+    }
+    panels::set_status(&ui.statusbar, &format!("Font {} pt", cfg.font_size));
+}
+
 /// Runs a registered external tool against the current project and editor.
 ///
 /// Output goes to the Compiler Output panel, like Dev-C++ pipes the tool
@@ -1477,7 +1540,13 @@ fn format_current_file(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
 fn run_tool(name: &str, ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     let (tool, ctx) = {
         let app_state = state.borrow();
-        let Some(tool) = app_state.config.tools.iter().find(|t| t.name == name).cloned() else {
+        let Some(tool) = app_state
+            .config
+            .tools
+            .iter()
+            .find(|t| t.name == name)
+            .cloned()
+        else {
             panels::show_error(&ui.window, "Unknown tool", name);
             return;
         };
@@ -1487,11 +1556,7 @@ fn run_tool(name: &str, ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     if tool.show_console {
         // Dev-C++ opens a console window for such tools; the clone launches
         // a terminal so the user sees interactive output.
-        let cmd = format!(
-            "{} {}",
-            tool.command,
-            tool.expand_args(&ctx)
-        );
+        let cmd = format!("{} {}", tool.command, tool.expand_args(&ctx));
         let child = std::process::Command::new("x-terminal-emulator")
             .arg("-e")
             .arg(cmd)
@@ -1518,10 +1583,7 @@ fn run_tool(name: &str, ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
                 ui.output_panel.append(&out.stderr);
             }
             let status = if out.success { "done" } else { "failed" };
-            panels::set_status(
-                &ui.statusbar,
-                &format!("Tool {name} {status}"),
-            );
+            panels::set_status(&ui.statusbar, &format!("Tool {name} {status}"));
         }
         Err(e) => panels::show_error(&ui.window, "Tool failed", &e.to_string()),
     }
@@ -1587,7 +1649,7 @@ fn show_tool_configurator(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     dialog.add_button("Close", gtk::ResponseType::Close);
 
     // Shared list refiller: every handler rebuilds the list after a change.
-    let refresh: Rc<dyn Fn(&[devcpp_core::tools::ToolEntry])> = {
+    let refresh: ToolListRefresher = {
         let list = list.clone();
         Rc::new(move |tools: &[devcpp_core::tools::ToolEntry]| {
             while let Some(child) = list.first_child() {
@@ -1671,7 +1733,7 @@ fn show_tool_editor(
     ui: &Rc<Ui>,
     state: &Rc<RefCell<AppState>>,
     parent: &gtk::Dialog,
-    refresh: Rc<dyn Fn(&[devcpp_core::tools::ToolEntry])>,
+    refresh: ToolListRefresher,
 ) {
     let name_entry = gtk::Entry::builder().placeholder_text("Tool name").build();
     let command_entry = gtk::Entry::builder().placeholder_text("executable").build();
@@ -1760,7 +1822,7 @@ fn show_tool_editor(
                     return;
                 }
             }
-                        refresh(&state_save.borrow().config.tools);
+            refresh(&state_save.borrow().config.tools);
             install_menu(&ui_save, &state_save);
             parent_rebuild.present();
         }
