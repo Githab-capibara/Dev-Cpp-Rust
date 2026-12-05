@@ -236,6 +236,18 @@ impl Editor {
             .to_string()
     }
 
+    /// Replaces the whole buffer with `text`, keeping it in the undo history.
+    ///
+    /// Dev-C++ applies AStyle to a scratch file and reloads it; here the
+    /// formatter text is applied to the live buffer so Ctrl+Z still works.
+    pub fn set_text(&self, text: &str) {
+        self.snapshot_undo();
+        let mut start = self.buffer.start_iter();
+        let mut end = self.buffer.end_iter();
+        self.buffer.delete(&mut start, &mut end);
+        self.buffer.insert(&mut start, text);
+    }
+
     /// The cursor line, 1-based.
     #[must_use]
     pub fn cursor_line(&self) -> u32 {
@@ -620,32 +632,38 @@ impl Editor {
 
     /// The source buffer, for tests and tooling.
     #[must_use]
+    #[allow(dead_code, reason = "used by the find_replace integration test")]
     pub fn buffer(&self) -> sourceview::Buffer {
         self.buffer.clone()
     }
 
     /// Types text into the find entry.
+    #[allow(dead_code, reason = "used by the find_replace integration test")]
     pub fn set_find_text(&self, text: &str) {
         self.find_entry.set_text(text);
     }
 
     /// Types text into the replace entry.
+    #[allow(dead_code, reason = "used by the find_replace integration test")]
     pub fn set_replace_text(&self, text: &str) {
         self.replace_entry.set_text(text);
     }
 
     /// Flips the regex mode checkbox and rebuilds the search context.
+    #[allow(dead_code, reason = "used by the find_replace integration test")]
     pub fn set_regex(&self, enabled: bool) {
         self.opt_regex.set_active(enabled);
     }
 
     /// Flips the match-case checkbox.
+    #[allow(dead_code, reason = "used by the find_replace integration test")]
     pub fn set_case(&self, enabled: bool) {
         self.opt_case.set_active(enabled);
     }
 
     /// Reads the info label, which reports the match line or a failure.
     #[must_use]
+    #[allow(dead_code, reason = "used by the find_replace integration test")]
     pub fn find_status(&self) -> String {
         self.find_info.text().to_string()
     }
@@ -777,12 +795,42 @@ impl Editor {
     }
 
     /// Applies the configured font.
-    pub fn apply_font(&self, family: &str, size: u16) {
-        let css = format!("textview {{ font-family: {family}; font-size: {size}pt; }}");
+    /// Applies the user's editor appearance settings.
+    ///
+    /// Dev-C++ keeps these in the registry (`Source/CompilerOptions.pas`
+    /// plus `SynEdit` defaults); the clone reads them from its TOML config.
+    /// Every field of `EditorConfig` is mapped to a GtkSourceView property,
+    /// so the settings dialog changes what the editor shows on next launch.
+    pub fn apply_editor_config(&self, cfg: &devcpp_core::config::EditorConfig) {
+        let view = &self.view;
+        let buffer = &self.buffer;
+        view.set_show_line_numbers(cfg.show_line_numbers);
+        view.set_monospace(true);
+        view.set_highlight_current_line(cfg.highlight_current_line);
+        view.set_auto_indent(cfg.auto_indent);
+        view.set_insert_spaces_instead_of_tabs(cfg.insert_spaces);
+        view.set_tab_width(cfg.tab_width as u32);
+        view.set_show_right_margin(cfg.show_minimap);
+        view.set_background_pattern(if cfg.show_whitespace {
+            sourceview::BackgroundPatternType::Grid
+        } else {
+            sourceview::BackgroundPatternType::None
+        });
+        buffer.set_highlight_matching_brackets(cfg.brace_matching);
+        // Word wrap is a view property, not CSS; the font stays in CSS.
+        view.set_wrap_mode(if cfg.word_wrap {
+            gtk::WrapMode::Word
+        } else {
+            gtk::WrapMode::None
+        });
+        let css = format!(
+            "textview {{ font-family: {}; font-size: {}pt; }}",
+            cfg.font_family, cfg.font_size
+        );
         let provider = gtk::CssProvider::new();
         provider.load_from_data(&css);
-        let context = self.view.style_context();
-        context.add_provider(&provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+        view.style_context()
+            .add_provider(&provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
     }
 
     /// Enables or disables the right margin (used as a minimap placeholder).

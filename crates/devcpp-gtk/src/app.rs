@@ -275,6 +275,7 @@ const ACCELERATORS: &[(&str, &str)] = &[
     ("toggle-breakpoint", "F2"),
     ("find", "<Control>f"),
     ("replace", "<Control>h"),
+    ("format", "<Shift><Control>f"),
     ("cut", "<Control>x"),
     ("copy", "<Control>c"),
     ("paste", "<Control>v"),
@@ -296,6 +297,25 @@ fn install_actions(app: &gtk::Application, ui: &Rc<Ui>, state: &Rc<RefCell<AppSt
         action.connect_activate(move |_, _| handler());
         group.add_action(&action);
     };
+
+    // Tool Manager: one action per registered tool, plus the configurator.
+    // Names are `tool.<tool name>`, so the menu and the group stay in sync.
+    for tool in state.borrow().config.tools.iter().cloned().collect::<Vec<_>>() {
+        let name = tool.name.clone();
+        let ui_tool = ui.clone();
+        let state_tool = state.clone();
+        add(
+            &format!("tool.{name}"),
+            Box::new(move || run_tool(&name, &ui_tool, &state_tool)),
+        );
+    }
+
+    let ui_tools = ui.clone();
+    let state_tools = state.clone();
+    add(
+        "configure-tools",
+        Box::new(move || show_tool_configurator(&ui_tools, &state_tools)),
+    );
 
     let ui_build = ui.clone();
     let state_build = state.clone();
@@ -490,6 +510,13 @@ fn install_actions(app: &gtk::Application, ui: &Rc<Ui>, state: &Rc<RefCell<AppSt
         Box::new(move || show_tools(&ui_tools, &state_tools)),
     );
 
+    let ui_tools = ui.clone();
+    let state_tools = state.clone();
+    add(
+        "format",
+        Box::new(move || format_current_file(&ui_tools, &state_tools)),
+    );
+
     let ui_goto = ui.clone();
     let state_goto = state.clone();
     add(
@@ -586,7 +613,18 @@ fn install_menu(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     menu.append_submenu(Some("De_bug"), &debug_menu);
 
     let tools_menu = gio::Menu::new();
+    for tool in &state.borrow().config.tools {
+        // Each tool gets its own action, named after the tool name, so the
+        // menu can be rebuilt without touching the action group.
+        let action_name = format!("win.tool.{}", tool.name);
+        tools_menu.append(Some(&tool.name), Some(&action_name));
+    }
+    if !state.borrow().config.tools.is_empty() {
+        tools_menu.append_item(&gio::MenuItem::new(None, Some("separator")));
+    }
+    tools_menu.append(Some("_Format Source"), Some("win.format"));
     tools_menu.append(Some("_Toolchain…"), Some("win.tools"));
+    tools_menu.append(Some("_Configure Tools…"), Some("win.configure-tools"));
     menu.append_submenu(Some("_Tools"), &tools_menu);
 
     let help_menu = gio::Menu::new();
@@ -697,11 +735,8 @@ fn open_file(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, path: &Path) {
     let index = Rc::clone(&state.borrow().index);
     let editor = Editor::new(path, index);
     editor.apply_language();
-    let (family, size) = {
-        let cfg = &state.borrow().config;
-        (cfg.editor.font_family.clone(), cfg.editor.font_size)
-    };
-    editor.apply_font(&family, size);
+    let cfg = state.borrow().config.editor.clone();
+    editor.apply_editor_config(&cfg);
     // A file already open in another tab is focused instead of duplicated.
     let existing = {
         let app_state = state.borrow();
@@ -734,11 +769,10 @@ fn open_file(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, path: &Path) {
 fn open_new_editor(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     let index = Rc::clone(&state.borrow().index);
     let editor = Editor::new(Path::new(""), index);
-    let (family, size) = {
-        let cfg = &state.borrow().config;
-        (cfg.editor.font_family.clone(), cfg.editor.font_size)
-    };
-    editor.apply_font(&family, size);
+    {
+        let cfg = state.borrow().config.editor.clone();
+        editor.apply_editor_config(&cfg);
+    }
     let page = ui
         .notebook
         .append_page(&editor.widget, Some(&gtk::Label::new(Some("untitled"))));
@@ -1317,6 +1351,12 @@ fn action_save_now(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
             } else {
                 panels::set_status(&ui.statusbar, "File saved");
             }
+            // The IDE's settings and tools live in the same config file the
+            // user just edited, so a save flushes them too. Without this the
+            // Tool Manager would silently drop registrations on exit.
+            if let Err(e) = state.borrow().config.save() {
+                panels::show_error(&ui.window, "Cannot save settings", &e.to_string());
+            }
         }
         if let Some(project) = state.borrow().project.as_ref() {
             if let Err(e) = project.save() {
@@ -1386,6 +1426,347 @@ fn index_for(project: &Project) -> SymbolIndex {
         .map(|u| u.absolute_path(&project.directory()))
         .collect();
     SymbolIndex::build(&files)
+}
+
+/// Formats the active editor buffer with the configured formatter.
+///
+/// Dev-C++ ships AStyle and would fail the action when it is missing; here the
+/// first installed formatter is used instead (`clang-format`, then `astyle`),
+/// so the menu item works on stock Arch and Fedora alike. A buffer that the
+/// formatter rejects (usually a syntax error) keeps its text — formatting must
+/// never lose source.
+fn format_current_file(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
+    let Some(editor) = current_editor(ui, state) else {
+        return;
+    };
+    let preferred = state.borrow().config.build.formatter.clone();
+    let Some(style) = devcpp_core::format::detect(&preferred) else {
+        panels::show_error(
+            &ui.window,
+            "No formatter",
+            "Install clang-format or astyle to format source.",
+        );
+        return;
+    };
+    let source = editor.text();
+    match devcpp_core::format::format_source(&source, style) {
+        Ok(formatted) if formatted != source => {
+            editor.set_text(&formatted);
+            editor.save().ok();
+            panels::set_status(
+                &ui.statusbar,
+                &format!("Formatted with {}", style.command()),
+            );
+        }
+        Ok(_) => panels::set_status(&ui.statusbar, "Already formatted"),
+        Err(devcpp_core::format::FormatError::NotFound(tool)) => {
+            panels::show_error(&ui.window, "Formatter missing", &tool)
+        }
+        Err(devcpp_core::format::FormatError::Failed(message)) => {
+            panels::show_error(&ui.window, "Formatter rejected the source", &message)
+        }
+        Err(e) => panels::show_error(&ui.window, "Format failed", &e.to_string()),
+    }
+}
+
+/// Runs a registered external tool against the current project and editor.
+///
+/// Output goes to the Compiler Output panel, like Dev-C++ pipes the tool
+/// output into the log; a tool that writes to a terminal is expected to have
+/// `show_console` set, in which case Dev-C++ opens a console window.
+fn run_tool(name: &str, ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
+    let (tool, ctx) = {
+        let app_state = state.borrow();
+        let Some(tool) = app_state.config.tools.iter().find(|t| t.name == name).cloned() else {
+            panels::show_error(&ui.window, "Unknown tool", name);
+            return;
+        };
+        let ctx = tool_context(&app_state);
+        (tool, ctx)
+    };
+    if tool.show_console {
+        // Dev-C++ opens a console window for such tools; the clone launches
+        // a terminal so the user sees interactive output.
+        let cmd = format!(
+            "{} {}",
+            tool.command,
+            tool.expand_args(&ctx)
+        );
+        let child = std::process::Command::new("x-terminal-emulator")
+            .arg("-e")
+            .arg(cmd)
+            .spawn();
+        if let Err(e) = child {
+            panels::show_error(&ui.window, "Cannot open a console", &e.to_string());
+            return;
+        }
+        return;
+    }
+    panels::set_status(&ui.statusbar, &format!("Running {name}…"));
+    ui.output_panel.clear();
+    ui.output_panel
+        .append(&format!("$ {} {}\n", tool.command, tool.expand_args(&ctx)));
+    let manager = devcpp_core::tools::ToolManager {
+        tools: vec![tool.clone()],
+    };
+    match manager.run(name, &ctx) {
+        Ok(out) => {
+            if !out.stdout.is_empty() {
+                ui.output_panel.append(&out.stdout);
+            }
+            if !out.stderr.is_empty() {
+                ui.output_panel.append(&out.stderr);
+            }
+            let status = if out.success { "done" } else { "failed" };
+            panels::set_status(
+                &ui.statusbar,
+                &format!("Tool {name} {status}"),
+            );
+        }
+        Err(e) => panels::show_error(&ui.window, "Tool failed", &e.to_string()),
+    }
+}
+
+/// Builds the placeholder context from the live app state.
+fn tool_context(state: &AppState) -> devcpp_core::tools::ToolContext {
+    let project = state.project.as_ref();
+    let active_file = state
+        .editors
+        .first()
+        .map(|e| e.path.borrow().clone())
+        .unwrap_or_default();
+    devcpp_core::tools::ToolContext {
+        project_dir: project
+            .map(|p| p.directory())
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default()),
+        project_file: project.map(|p| p.file_name.clone()).unwrap_or_default(),
+        active_file,
+        compiler: state.config.build.c_compiler.clone(),
+        cpp_compiler: state.config.build.cpp_compiler.clone(),
+        debugger: state.config.build.debugger.clone(),
+    }
+}
+
+/// The Tool Manager editor: add, edit and remove tools, then save to config.
+///
+/// Dev-C++ `Source/ToolEditFrm.pas` is the reference UI; this is the same
+/// data model (name, executable, arguments, working directory, console)
+/// driven through a compact GTK4 form.
+fn show_tool_configurator(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
+    let list = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::Single)
+        .build();
+    let add_button = gtk::Button::with_label("Add");
+    let edit_button = gtk::Button::with_label("Edit");
+    let remove_button = gtk::Button::with_label("Remove");
+    let buttons = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(6)
+        .build();
+    buttons.append(&add_button);
+    buttons.append(&edit_button);
+    buttons.append(&remove_button);
+
+    let content = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(8)
+        .margin_top(8)
+        .margin_bottom(8)
+        .margin_start(8)
+        .margin_end(8)
+        .build();
+    content.append(&list);
+    content.append(&buttons);
+
+    let dialog = gtk::Dialog::builder()
+        .title("Configure Tools")
+        .transient_for(&ui.window)
+        .modal(true)
+        .child(&content)
+        .build();
+    dialog.add_button("Close", gtk::ResponseType::Close);
+
+    // Shared list refiller: every handler rebuilds the list after a change.
+    let refresh: Rc<dyn Fn(&[devcpp_core::tools::ToolEntry])> = {
+        let list = list.clone();
+        Rc::new(move |tools: &[devcpp_core::tools::ToolEntry]| {
+            while let Some(child) = list.first_child() {
+                list.remove(&child);
+            }
+            for tool in tools {
+                let label = gtk::Label::new(Some(&format!(
+                    "{} — {} {}",
+                    tool.name, tool.command, tool.args
+                )));
+                label.set_xalign(0.0);
+                list.append(&label);
+            }
+        })
+    };
+    refresh(&state.borrow().config.tools);
+
+    let state_add = state.clone();
+    let ui_add = ui.clone();
+    let dialog_add = dialog.clone();
+    let refresh_add = Rc::clone(&refresh);
+    add_button.connect_clicked(move |_| {
+        show_tool_editor(None, &ui_add, &state_add, &dialog_add, refresh_add.clone());
+    });
+
+    let ui_edit = ui.clone();
+    let state_edit = state.clone();
+    let dialog_edit = dialog.clone();
+    let list_edit = list.clone();
+    let refresh_edit = Rc::clone(&refresh);
+    edit_button.connect_clicked(move |_| {
+        let Some(row) = list_edit.selected_row() else {
+            return;
+        };
+        let tools = state_edit.borrow().config.tools.clone();
+        let Some(tool) = tools.get(row.index().max(0) as usize).cloned() else {
+            return;
+        };
+        show_tool_editor(
+            Some(tool),
+            &ui_edit,
+            &state_edit,
+            &dialog_edit,
+            refresh_edit.clone(),
+        );
+    });
+
+    let ui_remove = ui.clone();
+    let state_remove = state.clone();
+    let list_remove = list.clone();
+    let refresh_remove = Rc::clone(&refresh);
+    remove_button.connect_clicked(move |_| {
+        let Some(row) = list_remove.selected_row() else {
+            return;
+        };
+        let tools = state_remove.borrow().config.tools.clone();
+        let Some(tool) = tools.get(row.index().max(0) as usize).cloned() else {
+            return;
+        };
+        state_remove
+            .borrow_mut()
+            .config
+            .tools
+            .retain(|t| t.name != tool.name);
+        if let Err(e) = state_remove.borrow().config.save() {
+            panels::show_error(&ui_remove.window, "Cannot save settings", &e.to_string());
+            return;
+        }
+        refresh_remove(&state_remove.borrow().config.tools);
+        // The Tools menu lists the config, so it is rebuilt after a change.
+        install_menu(&ui_remove, &state_remove);
+    });
+
+    dialog.connect_response(move |dialog, _| dialog.destroy());
+    dialog.show();
+}
+
+/// Field-level editor for one tool; `None` means "new tool".
+fn show_tool_editor(
+    existing: Option<devcpp_core::tools::ToolEntry>,
+    ui: &Rc<Ui>,
+    state: &Rc<RefCell<AppState>>,
+    parent: &gtk::Dialog,
+    refresh: Rc<dyn Fn(&[devcpp_core::tools::ToolEntry])>,
+) {
+    let name_entry = gtk::Entry::builder().placeholder_text("Tool name").build();
+    let command_entry = gtk::Entry::builder().placeholder_text("executable").build();
+    let args_entry = gtk::Entry::builder()
+        .placeholder_text("arguments, e.g. -i %FILE%")
+        .build();
+    let dir_entry = gtk::Entry::builder()
+        .placeholder_text("working directory (blank = project dir)")
+        .build();
+    let console_check = gtk::CheckButton::with_label("Show console window");
+    if let Some(tool) = &existing {
+        name_entry.set_text(&tool.name);
+        command_entry.set_text(&tool.command);
+        args_entry.set_text(&tool.args);
+        dir_entry.set_text(&tool.working_dir);
+        console_check.set_active(tool.show_console);
+    }
+    let grid = gtk::Grid::builder()
+        .row_spacing(6)
+        .column_spacing(8)
+        .margin_top(8)
+        .margin_bottom(8)
+        .margin_start(8)
+        .margin_end(8)
+        .build();
+    let labels = ["Name", "Command", "Arguments", "Directory"];
+    for (i, label) in labels.iter().enumerate() {
+        grid.attach(&gtk::Label::new(Some(label)), 0, i as i32, 1, 1);
+    }
+    grid.attach(&name_entry, 1, 0, 1, 1);
+    grid.attach(&command_entry, 1, 1, 1, 1);
+    grid.attach(&args_entry, 1, 2, 1, 1);
+    grid.attach(&dir_entry, 1, 3, 1, 1);
+    grid.attach(&console_check, 1, 4, 1, 1);
+
+    let form = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(8)
+        .build();
+    form.append(&grid);
+    let hint = gtk::Label::new(Some(
+        "Placeholders: %FILE% %PROJECT% %PROJECTFILE% %COMPILER% %CPPCOMPILER% %DEBUGGER%",
+    ));
+    hint.set_xalign(0.0);
+    form.append(&hint);
+
+    let editor_dialog = gtk::Dialog::builder()
+        .title("Tool")
+        .transient_for(&ui.window)
+        .modal(true)
+        .child(&form)
+        .build();
+    editor_dialog.add_button("Cancel", gtk::ResponseType::Cancel);
+    editor_dialog.add_button("Save", gtk::ResponseType::Ok);
+
+    let state_save = state.clone();
+    let ui_save = ui.clone();
+    let parent_rebuild = parent.clone();
+    editor_dialog.connect_response(move |editor_dialog, response| {
+        if response == gtk::ResponseType::Ok {
+            let tool = devcpp_core::tools::ToolEntry {
+                name: name_entry.text().to_string(),
+                command: command_entry.text().to_string(),
+                args: args_entry.text().to_string(),
+                working_dir: dir_entry.text().to_string(),
+                show_console: console_check.is_active(),
+            };
+            if tool.name.is_empty() {
+                panels::show_error(&ui_save.window, "Name required", "A tool needs a name.");
+                return;
+            }
+            {
+                let mut app_state = state_save.borrow_mut();
+                if let Some(slot) = app_state
+                    .config
+                    .tools
+                    .iter_mut()
+                    .find(|t| t.name == tool.name)
+                {
+                    *slot = tool;
+                } else {
+                    app_state.config.tools.push(tool);
+                }
+                if let Err(e) = app_state.config.save() {
+                    panels::show_error(&ui_save.window, "Cannot save settings", &e.to_string());
+                    return;
+                }
+            }
+                        refresh(&state_save.borrow().config.tools);
+            install_menu(&ui_save, &state_save);
+            parent_rebuild.present();
+        }
+        editor_dialog.destroy();
+    });
+    editor_dialog.show();
 }
 
 fn show_tools(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
