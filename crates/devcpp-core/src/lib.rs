@@ -13,6 +13,7 @@ pub mod completion;
 pub mod config;
 pub mod debugger;
 pub mod diagnostics;
+pub mod format;
 pub mod makefile;
 pub mod mi;
 pub mod paths;

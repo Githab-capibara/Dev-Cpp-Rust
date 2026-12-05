@@ -42,6 +42,10 @@ pub struct Editor {
     replace_entry: gtk::Entry,
     /// Live search context of the buffer (rebuilt when the bar shows).
     search: RefCell<Option<sourceview::SearchContext>>,
+    /// Search mode checkboxes, kept so `ensure_search` can read them.
+    opt_case: gtk::CheckButton,
+    opt_regex: gtk::CheckButton,
+    opt_word: gtk::CheckButton,
     /// Text snapshots for undo, oldest first.
     undo_history: RefCell<Vec<String>>,
     /// Text snapshots for redo, newest first.
@@ -85,6 +89,19 @@ impl Editor {
         let replace_button = gtk::Button::with_label("Replace");
         let replace_all_button = gtk::Button::with_label("Replace All");
         let close_button = gtk::Button::with_label("×");
+        // Search-mode toggles, like the find bars of Dev-C++ / SciTE.
+        let opt_case = gtk::CheckButton::builder()
+            .label("Match case")
+            .halign(gtk::Align::Center)
+            .build();
+        let opt_regex = gtk::CheckButton::builder()
+            .label("Regex")
+            .halign(gtk::Align::Center)
+            .build();
+        let opt_word = gtk::CheckButton::builder()
+            .label("Word")
+            .halign(gtk::Align::Center)
+            .build();
 
         let find_row = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
@@ -97,6 +114,9 @@ impl Editor {
         find_row.append(&find_entry);
         find_row.append(&prev_button);
         find_row.append(&next_button);
+        find_row.append(&opt_case);
+        find_row.append(&opt_regex);
+        find_row.append(&opt_word);
         find_row.append(&find_info);
         find_row.append(&close_button);
         let replace_row = gtk::Box::builder()
@@ -153,6 +173,9 @@ impl Editor {
             replace_row,
             replace_entry,
             search: RefCell::new(None),
+            opt_case,
+            opt_regex,
+            opt_word,
             undo_history: RefCell::new(Vec::new()),
             redo_history: RefCell::new(Vec::new()),
             last_sample: Rc::new(RefCell::new(String::new())),
@@ -595,14 +618,51 @@ impl Editor {
         self.find_info.set_text(&format!("Line {line}"));
     }
 
+    /// The source buffer, for tests and tooling.
+    #[must_use]
+    pub fn buffer(&self) -> sourceview::Buffer {
+        self.buffer.clone()
+    }
+
+    /// Types text into the find entry.
+    pub fn set_find_text(&self, text: &str) {
+        self.find_entry.set_text(text);
+    }
+
+    /// Types text into the replace entry.
+    pub fn set_replace_text(&self, text: &str) {
+        self.replace_entry.set_text(text);
+    }
+
+    /// Flips the regex mode checkbox and rebuilds the search context.
+    pub fn set_regex(&self, enabled: bool) {
+        self.opt_regex.set_active(enabled);
+    }
+
+    /// Flips the match-case checkbox.
+    pub fn set_case(&self, enabled: bool) {
+        self.opt_case.set_active(enabled);
+    }
+
+    /// Reads the info label, which reports the match line or a failure.
+    #[must_use]
+    pub fn find_status(&self) -> String {
+        self.find_info.text().to_string()
+    }
+
     /// Creates (once) the search context mirroring the find entry text.
+    ///
+    /// The mode checkboxes are read on every (re)build, so toggling regex or
+    /// case immediately applies — the context is dropped whenever any of them
+    /// changes (`ensure_search` then recreates it with the new flags).
     fn ensure_search(&self) -> std::cell::RefMut<'_, Option<sourceview::SearchContext>> {
         if self.search.borrow().is_none() {
             let settings = sourceview::SearchSettings::builder()
                 .search_text(self.find_entry.text().to_string())
-                .case_sensitive(false)
+                .case_sensitive(self.opt_case.is_active())
                 .wrap_around(true)
-                .regex_enabled(false)
+                .regex_enabled(self.opt_regex.is_active())
+                .at_word_boundaries(self.opt_word.is_active())
                 .build();
             let context = sourceview::SearchContext::new(&self.buffer, Some(&settings));
             context.set_highlight(true);
@@ -611,9 +671,17 @@ impl Editor {
         self.search.borrow_mut()
     }
 
-    /// Drops the search context (highlight disappears).
+    /// Drops the live search context (highlight disappears).
     fn take_search(&self) {
         *self.search.borrow_mut() = None;
+    }
+
+    /// Drops the search context so the next search re-creates it from the
+    /// current entry text and mode checkboxes.
+    fn drop_search(&self) {
+        if self.find_bar_visible() {
+            self.take_search();
+        }
     }
 
     /// Wires the find bar buttons and its keyboard behaviour. Called with the
@@ -688,11 +756,13 @@ impl Editor {
 
         // Editing the search text invalidates the live context.
         let invalidate = Rc::clone(me);
-        me.find_entry.connect_changed(move |_| {
-            if invalidate.search.borrow().is_some() {
-                invalidate.search.borrow_mut().take();
-            }
-        });
+        invalidate_search_on_change(&me.find_entry, &invalidate);
+        // Toggling a search mode must rebuild the context with new flags.
+        for opt in [&me.opt_case, &me.opt_regex, &me.opt_word] {
+            let invalidate = Rc::clone(me);
+            let opt = opt.clone();
+            opt.connect_toggled(move |_| invalidate.drop_search());
+        }
 
         let prev_editor = Rc::clone(me);
         prev.connect_clicked(move |_| prev_editor.find_prev());
@@ -720,6 +790,12 @@ impl Editor {
     pub fn set_minimap(&self, enabled: bool) {
         self.view.set_show_right_margin(enabled);
     }
+}
+
+/// Invalidates the live search context whenever `entry` text changes.
+fn invalidate_search_on_change(entry: &gtk::Entry, editor: &Rc<Editor>) {
+    let editor = Rc::clone(editor);
+    entry.connect_changed(move |_| editor.drop_search());
 }
 
 /// Computes completion candidates for the current cursor position of `buffer`.
