@@ -201,13 +201,23 @@ fn build_ui(app: &gtk::Application) {
     statusbar.set_xalign(0.0);
     statusbar.set_margin_start(6);
     statusbar.set_margin_end(6);
+    statusbar.set_hexpand(true);
+    // Dev-C++'s second status field: `Line: 12 Col: 5`, always the right edge.
+    let cursor_field = gtk::Label::new(None);
+    cursor_field.set_xalign(1.0);
+    cursor_field.set_margin_end(6);
+    let status_row = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .build();
+    status_row.append(&statusbar);
+    status_row.append(&cursor_field);
     let toolbar = build_toolbar();
     let vbox = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .build();
     vbox.append(&toolbar);
     vbox.append(&main_paned);
-    vbox.append(&statusbar);
+    vbox.append(&status_row);
     window.set_child(Some(&vbox));
 
     let ui = Rc::new(Ui {
@@ -218,6 +228,8 @@ fn build_ui(app: &gtk::Application) {
         output_panel,
         debug_panel,
         statusbar,
+        cursor_field,
+        status_row,
         side_box,
         bottom_box,
     });
@@ -273,6 +285,10 @@ pub(crate) struct Ui {
     output_panel: Rc<OutputPanel>,
     debug_panel: Rc<DebugPanel>,
     statusbar: gtk::Label,
+    /// `Line: X Col: Y`, updated on every caret move.
+    cursor_field: gtk::Label,
+    /// The row holding both status fields; View → Status Bar hides it whole.
+    status_row: gtk::Box,
     /// Side column (project manager + class browser), toggled by the View menu.
     side_box: gtk::Box,
     /// Bottom column (compiler output + debug), toggled by the View menu.
@@ -901,7 +917,7 @@ fn install_actions(app: &gtk::Application, ui: &Rc<Ui>, state: &Rc<RefCell<AppSt
     // --- View: panel visibility toggles -----------------------------------
     let macro_toggles: &[(&str, PanelToggle)] = &[
         ("toggle-project-manager", |ui, v| ui.side_box.set_visible(v)),
-        ("toggle-statusbar", |ui, v| ui.statusbar.set_visible(v)),
+        ("toggle-statusbar", |ui, v| ui.status_row.set_visible(v)),
         ("toggle-output-panel", |ui, v| ui.bottom_box.set_visible(v)),
     ];
     for (name, toggle) in macro_toggles {
@@ -1212,10 +1228,27 @@ fn current_editor(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) -> Option<Rc<Edito
     app_state.editors.get(index).cloned()
 }
 
+/// Wires an editor's caret moves into the status bar's position field.
+///
+/// Dev-C++ shows `Line: X Col: Y`; the editor never knows the label, so the
+/// hook is registered here, once per tab.
+fn attach_cursor_field(editor: &Rc<Editor>, ui: &Rc<Ui>) {
+    let field = ui.cursor_field.clone();
+    // Paint the position before the first caret move, otherwise a freshly
+    // opened tab shows an empty field until the user types.
+    let line = editor.cursor_line();
+    let column = editor.cursor_column();
+    field.set_text(&format!("Line: {line} Col: {column}"));
+    editor.on_cursor_moved(move |line, column| {
+        field.set_text(&format!("Line: {line} Col: {column}"));
+    });
+}
+
 /// Opens `path` in the editor, reusing an already open tab.
 fn open_file(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, path: &Path) {
     let index = Rc::clone(&state.borrow().index);
     let editor = Editor::new(path, index);
+    attach_cursor_field(&editor, ui);
     editor.apply_language();
     let cfg = state.borrow().config.editor.clone();
     editor.apply_editor_config(&cfg);
@@ -1251,6 +1284,7 @@ fn open_file(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, path: &Path) {
 fn open_new_editor(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     let index = Rc::clone(&state.borrow().index);
     let editor = Editor::new(Path::new(""), index);
+    attach_cursor_field(&editor, ui);
     {
         let cfg = state.borrow().config.editor.clone();
         editor.apply_editor_config(&cfg);
@@ -1435,14 +1469,20 @@ fn poll_build(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
             }
         }
         if finished {
-            panels::set_status(
-                &ui_clone.statusbar,
-                if success {
-                    "Build succeeded"
-                } else {
-                    "Build failed"
-                },
-            );
+            let summary = ui_clone.output_panel.summary();
+            let text = if success {
+                match &summary {
+                    Some(tally) => format!("Build succeeded — {tally}"),
+                    None => "Build succeeded".to_string(),
+                }
+            } else {
+                match &summary {
+                    Some(tally) => format!("Build failed — {tally}"),
+                    None => "Build failed".to_string(),
+                }
+            };
+            panels::set_status(&ui_clone.statusbar, &text);
+            ui_clone.output_panel.append(&text);
             return glib::ControlFlow::Break;
         }
         state_clone.borrow_mut().build_job = Some(job);

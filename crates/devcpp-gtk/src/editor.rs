@@ -17,6 +17,12 @@ use sourceview::LanguageManager;
 use devcpp_core::completion;
 use devcpp_core::symbols::{CompletionCandidate, SymbolIndex};
 
+/// A caret observer, called with `(line, column)` after every move.
+type CursorHook = Box<dyn Fn(u32, u32)>;
+
+/// The registered caret observers of an editor.
+type CursorHooks = RefCell<Vec<CursorHook>>;
+
 /// A single open source file.
 pub struct Editor {
     /// The notebook page widget.
@@ -54,6 +60,8 @@ pub struct Editor {
     last_sample: Rc<RefCell<String>>,
     /// Whether an edit batch is still accumulating changes.
     batch_open: Rc<Cell<bool>>,
+    /// Fired after every caret move with `(line, column)`, 1-based.
+    cursor_hooks: CursorHooks,
 }
 
 impl Editor {
@@ -180,10 +188,22 @@ impl Editor {
             redo_history: RefCell::new(Vec::new()),
             last_sample: Rc::new(RefCell::new(String::new())),
             batch_open: Rc::new(Cell::new(false)),
+            cursor_hooks: RefCell::new(Vec::new()),
         });
         editor.load();
         editor.last_sample.replace(editor.text());
         editor.install_completion();
+        // Caret moves must reach the status bar's `Line: X Col: Y` field;
+        // `notify::cursor-position` is the only signal that fires for every
+        // move, including mouse clicks and arrow keys.
+        let weak = Rc::downgrade(&editor);
+        editor
+            .buffer
+            .connect_notify_local(Some("cursor-position"), move |_, _| {
+                if let Some(editor) = weak.upgrade() {
+                    editor.fire_cursor_hooks();
+                }
+            });
         Self::install_find_bar(
             &editor,
             &prev_button,
@@ -255,11 +275,25 @@ impl Editor {
         (iter.line() + 1) as u32
     }
 
-    /// The cursor column, 1-based and counted in characters.
+    /// Registers a callback fired after every caret move with `(line, column)`,
+    /// both 1-based.
     ///
-    /// Dev-C++'s status bar shows `Line: X Col: Y`, where Y is character
-    /// based; UTF-8 byte offsets would be off by the width of every
-    /// non-ASCII character.
+    /// The status bar keeps Dev-C++'s position field this way, instead of
+    /// the editor owning the widget.
+    pub fn on_cursor_moved(&self, callback: impl Fn(u32, u32) + 'static) {
+        self.cursor_hooks.borrow_mut().push(Box::new(callback));
+    }
+
+    /// Runs every registered caret callback once.
+    fn fire_cursor_hooks(&self) {
+        let line = self.cursor_line();
+        let column = self.cursor_column();
+        for hook in self.cursor_hooks.borrow().iter() {
+            hook(line, column);
+        }
+    }
+
+    /// The cursor column, 1-based and counted in characters.
     #[must_use]
     pub fn cursor_column(&self) -> u32 {
         let iter = self.buffer.iter_at_mark(&self.buffer.get_insert());

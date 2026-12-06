@@ -73,13 +73,16 @@ Legend: ☐ not started · ◐ in progress · ☑ done
       Import, Export (HTML/RTF/Tex), Print, Exit.
 - [x] Edit: Insert▸Date.
 - [ ] Edit: Toggle/Goto Bookmarks, Collapse/Uncollapse, Comment Header.
-- [ ] Search: Find in all files, Search again(+backwards), Incremental,
-      Goto function.
+- [x] Search: Find in files (project-wide, case + whole word), Find
+      Next/Previous bound to `F3`/`Shift+F3`, Goto function (symbol index).
+- [ ] Search: Incremental (Find-while-typing inside the open buffer).
 - [ ] View: 8 toolbar checkboxes, To-Do list, floating panels.
-- [ ] Project: New unit, Add file, Remove file, Project options.
+- [x] Project: New unit, Add file, Remove file, Project options.
 - [ ] Execute: Syntax check current, Makefile, Stop execution,
       Goto breakpoint.
-- [ ] Tools: Compiler options, Environment options, Configure shortcuts.
+- [x] Tools: Compiler options (3 tabs, checkbox + dropdown, Apply ->
+      `CompilerSettings=`).
+- [ ] Tools: Environment options, Configure shortcuts.
 - [ ] Debug: attach, CPU window.
 - [ ] Window: List, Next, Previous, Full screen.
 - [ ] Help: Help, Tips.
@@ -89,7 +92,8 @@ Legend: ☐ not started · ◐ in progress · ☑ done
       Specials, Classes — dockable bar with visibility toggles.
 
 ### 2.3 Dialogs ☐
-- [ ] Compiler options (5 tabs, grouped, dropdowns).
+- [x] Compiler options: 3 tabs (C / C++ / Linker), all 25 original options,
+      `-std=` extended to C11/C17/C++14/17/20 with stable indices.
 - [ ] Project options (8 tabs).
 - [ ] Editor options (11 tabs).
 - [ ] Environment options.
@@ -124,7 +128,9 @@ Legend: ☐ not started · ◐ in progress · ☑ done
 
 ### 2.9 Extra ☐
 - [ ] Goto line / goto function dialogs.
-- [ ] Find in all files + Find results tab.
+- [x] Find in files across project units; hits render `path:line:column`,
+      click jumps via `Editor::goto_column`.
+- [ ] Find results tab in the output panel (own notebook page).
 - [ ] Incremental search.
 - [ ] CPU window.
 - [ ] Profile analysis.

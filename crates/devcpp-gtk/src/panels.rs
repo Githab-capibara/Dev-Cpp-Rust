@@ -169,6 +169,36 @@ impl OutputPanel {
             .find(|(l, _)| *l == line)
             .map(|(_, d)| d.clone())
     }
+
+    /// How many errors and how many warnings this build produced.
+    ///
+    /// Dev-C++'s compile log ends with a tally ("Errors: 1, Warnings: 0")
+    /// and the status bar repeats it; without it a failed build reads the
+    /// same as a clean one when the output panel is hidden.
+    #[must_use]
+    pub fn counts(&self) -> (usize, usize) {
+        let diagnostics = self.diagnostics.borrow();
+        let errors = diagnostics
+            .iter()
+            .filter(|(_, d)| d.severity == Severity::Error)
+            .count();
+        let warnings = diagnostics
+            .iter()
+            .filter(|(_, d)| d.severity == Severity::Warning)
+            .count();
+        (errors, warnings)
+    }
+
+    /// The tally line the build log ends with, `None` when nothing was
+    /// reported.
+    #[must_use]
+    pub fn summary(&self) -> Option<String> {
+        let (errors, warnings) = self.counts();
+        if errors == 0 && warnings == 0 {
+            return None;
+        }
+        Some(format!("{errors} error(s), {warnings} warning(s)"))
+    }
 }
 
 impl Default for OutputPanel {

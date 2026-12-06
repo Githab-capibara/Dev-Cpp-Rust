@@ -5,6 +5,20 @@
 ## [Unreleased]
 
 ### Added
+- **Статусбар: `Line: X Col: Y` + итог сборки.** Новое поле `cursor_field`
+  в правой части строки состояния (как в Dev-C++), обновляется через
+  `Editor::on_cursor_moved` — подписку на `notify::cursor-position`, так что
+  стрелки, клики и `goto_line`/`goto_column` всё равно двигают показания.
+  Колонка считается в символах, а не в байтах UTF-8.
+- **Итог сборки в логе и статусбаре:** `OutputPanel::counts`/`summary`
+  считают ошибки и предупреждения раздельно («1 error(s), 1 warning(s)»),
+  заметки и info в счёт не идут, `clear` сбрасывает. Без этого провалившаяся
+  сборка без ошибок компилятора читалась как успешная при закрытой панели.
+- Тесты: `tests/build_tally.rs` (6) — tally error/warning, notes=0,
+  чистый сбор без summary, `clear` сбрасывает, click-target выживает;
+  `tests/find_files.rs` (4) — `goto_column` по hit, кламп столбца,
+  результаты из файлов проекта, тумблеры case/whole-word.
+  Итого 171 тест.
 - **Диалог Compiler Options достиг паритета с оригиналом:** 25 опций
   `OptionDef` из `Source/devCFG.pas` (C/C++/Linker, checkbox и dropdown),
   применённые `settings` пишутся в `CompilerSettings=` на `.dev` при Apply.
