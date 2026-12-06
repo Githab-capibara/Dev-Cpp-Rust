@@ -22,6 +22,7 @@ pub mod project;
 pub mod search;
 pub mod symbols;
 pub mod templates;
+pub mod todo;
 pub mod toolchain;
 pub mod tools;
 

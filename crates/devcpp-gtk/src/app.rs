@@ -17,7 +17,7 @@ use devcpp_core::toolchain::Toolchain;
 
 use crate::compiler_options_dialog::show_compiler_options;
 use crate::editor::Editor;
-use crate::panels::{self, ClassPanel, DebugPanel, OutputPanel, ProjectPanel};
+use crate::panels::{self, ClassPanel, DebugPanel, OutputPanel, ProjectPanel, TodoPanel};
 use crate::panels::{show_error, show_info};
 use crate::project_options::show_project_options;
 
@@ -37,6 +37,27 @@ pub(crate) struct AppState {
     config: Config,
     /// The detected toolchain.
     toolchain: Toolchain,
+}
+
+impl AppState {
+    /// Re-applies `editor` settings to every open editor and persists them.
+    ///
+    /// Dev-C++'s Editor Options act immediately and survive a restart, so an
+    /// OK that did neither was a dead dialog. This takes `&mut self`: the
+    /// caller borrows the AppState's RefCell, so writing the stored config
+    /// is safe here.
+    pub(crate) fn apply_editor_settings(&mut self, editor: &devcpp_core::config::EditorConfig) {
+        self.config.editor = editor.clone();
+        if let Err(e) = self.config.save() {
+            // A config that cannot be written must not block the settings
+            // the user just asked for; the editors still get them.
+            eprintln!("cannot save config: {e}");
+        }
+        let editors = self.editors.clone();
+        for editor in &editors {
+            editor.apply_editor_config(&self.config.editor);
+        }
+    }
 }
 
 /// Starts the GTK application.
@@ -103,6 +124,8 @@ fn open_launch_target(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, path: &Path) {
                 ui.class_panel.set_index(&symbol_index);
                 *state.borrow_mut().index.borrow_mut() = symbol_index;
                 state.borrow_mut().project = Some(project);
+                refresh_todo(ui, state);
+                remember_project(ui, state, path);
                 panels::set_status(&ui.statusbar, "Project opened");
                 open_project_sources(ui, state);
             }
@@ -111,6 +134,24 @@ fn open_launch_target(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, path: &Path) {
     } else {
         open_file(ui, state, path);
     }
+}
+
+/// Stores `path` as the most recent project and rebuilds the Reopen submenu.
+///
+/// Dev-C++ refreshes File → Reopen on every open; without this write the
+/// submenu showed yesterday's list forever.
+fn remember_project(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, path: &Path) {
+    {
+        let mut config = state.borrow().config.clone();
+        config.push_recent(path);
+        if let Err(e) = config.save() {
+            eprintln!("cannot save recent projects: {e}");
+        }
+        state.borrow_mut().config = config;
+    }
+    let recent = state.borrow().config.recent_projects.clone();
+    RECENT_SLOTS.with(|slot| *slot.borrow_mut() = recent);
+    install_menu(ui, state);
 }
 
 fn build_ui(app: &gtk::Application) {
@@ -141,6 +182,7 @@ fn build_ui(app: &gtk::Application) {
 
     let project_panel = Rc::new(ProjectPanel::new());
     let class_panel = Rc::new(ClassPanel::new());
+    let todo_panel = Rc::new(TodoPanel::new());
     let output_panel = Rc::new(OutputPanel::new());
     let debug_panel = Rc::new(DebugPanel::new());
 
@@ -151,6 +193,7 @@ fn build_ui(app: &gtk::Application) {
         Some(&gtk::Label::new(Some("Project"))),
     );
     side_notebook.append_page(&class_panel.widget, Some(&gtk::Label::new(Some("Classes"))));
+    side_notebook.append_page(&todo_panel.widget, Some(&gtk::Label::new(Some("To-Do"))));
     let side_scroller = gtk::ScrolledWindow::builder()
         .hexpand(false)
         .vexpand(true)
@@ -225,6 +268,7 @@ fn build_ui(app: &gtk::Application) {
         notebook,
         project_panel,
         class_panel,
+        todo_panel,
         output_panel,
         debug_panel,
         statusbar,
@@ -282,6 +326,8 @@ pub(crate) struct Ui {
     notebook: gtk::Notebook,
     pub(crate) project_panel: Rc<ProjectPanel>,
     class_panel: Rc<ClassPanel>,
+    /// The To-Do list of the project (View → To-Do).
+    todo_panel: Rc<TodoPanel>,
     output_panel: Rc<OutputPanel>,
     debug_panel: Rc<DebugPanel>,
     statusbar: gtk::Label,
@@ -309,7 +355,11 @@ const ACCELERATORS: &[(&str, &str)] = &[
     ("save-as", "<Shift><Control>s"),
     ("quit", "<Control>q"),
     ("complete", "<Control>space"),
-    ("toggle-breakpoint", "F2"),
+    // F2 toggles a bookmark in Dev-C++ (Edit → Bookmarks); F4 toggles a
+    // breakpoint in its Debug menu. `debug` keeps Ctrl+F8 so F8 stays free.
+    ("toggle-bookmark", "F2"),
+    ("edit-goto-bookmark", "<Shift>F2"),
+    ("toggle-breakpoint", "F4"),
     ("find", "<Control>f"),
     ("replace", "<Control>h"),
     // F3 is Dev-C++'s "Search again" (next hit, no dialog); Shift+F3 goes back.
@@ -459,6 +509,45 @@ fn install_actions(app: &gtk::Application, ui: &Rc<Ui>, state: &Rc<RefCell<AppSt
     add(
         "toggle-breakpoint",
         Box::new(move || toggle_breakpoint(&ui_break, &state_break)),
+    );
+
+    // --- View: refresh the to-do list -------------------------------------
+    let ui_todo = ui.clone();
+    let state_todo = state.clone();
+    add(
+        "refresh-todo",
+        Box::new(move || refresh_todo(&ui_todo, &state_todo)),
+    );
+
+    // --- Edit: bookmarks (Dev-C++ F2 / Shift+F2) --------------------------
+    let ui_mark = ui.clone();
+    let state_mark = state.clone();
+    add(
+        "toggle-bookmark",
+        Box::new(move || {
+            if let Some(editor) = current_editor(&ui_mark, &state_mark) {
+                let line = editor.cursor_line();
+                let message = editor.toggle_bookmark(line);
+                let total = editor.bookmarks().len();
+                panels::set_status(
+                    &ui_mark.statusbar,
+                    &format!("{message} — {total} bookmark(s) in this file"),
+                );
+            }
+        }),
+    );
+    let ui_gmark = ui.clone();
+    let state_gmark = state.clone();
+    add(
+        "edit-goto-bookmark",
+        Box::new(move || {
+            if let Some(editor) = current_editor(&ui_gmark, &state_gmark) {
+                match editor.next_bookmark() {
+                    Some(line) => editor.goto_line(line),
+                    None => panels::set_status(&ui_gmark.statusbar, "No bookmark in this file"),
+                }
+            }
+        }),
     );
 
     let ui_find = ui.clone();
@@ -944,6 +1033,29 @@ fn install_actions(app: &gtk::Application, ui: &Rc<Ui>, state: &Rc<RefCell<AppSt
     RECENT_SLOTS.with(|slot| {
         *slot.borrow_mut() = recent.clone();
     });
+    // One action per slot, carrying its index as the target: a bare
+    // `win.open-recent` shares a single handler across every row, so no row
+    // could know which path it meant.
+    let registered = RECENT_ACTION_COUNT.with(|count| {
+        let previous = count.get();
+        for index in 0..previous {
+            group.remove_action(&format!("open-recent.{index}"));
+        }
+        let ui_recent = ui.clone();
+        let state_recent = state.clone();
+        for index in 0..recent.len() {
+            let action = gio::SimpleAction::new(&format!("open-recent.{index}"), None);
+            let ui_row = ui_recent.clone();
+            let state_row = state_recent.clone();
+            action.connect_activate(move |_, _| {
+                open_recent_at(&ui_row, &state_row, index);
+            });
+            group.add_action(&action);
+        }
+        count.set(recent.len());
+        previous
+    });
+    let _ = registered;
     let ui_reopen_menu = ui.clone();
     let state_reopen_menu = state.clone();
     add(
@@ -974,6 +1086,25 @@ thread_local! {
     /// the menu is rebuilt. `gio::Menu` cannot carry user data per item, so the
     /// index of the chosen item is looked up here.
     static RECENT_SLOTS: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+
+    /// How many positional `open-recent.<n>` actions this menu registered.
+    /// A menu rebuild has to drop the old ones first: `SimpleActionGroup`
+    /// replaces an action of the same name but keeps the old item's target,
+    /// which would leave a stale entry pointing at a new index.
+    static RECENT_ACTION_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Opens the project at slot `index` of the recent list.
+///
+/// The index comes from the menu item's action target, so the handler does not
+/// depend on which row the user saw; a rebuilt menu simply registers more
+/// slots.
+fn open_recent_at(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, index: usize) {
+    let Some(path) = RECENT_SLOTS.with(|slot| slot.borrow().get(index).cloned()) else {
+        panels::set_status(&ui.statusbar, "That project is no longer in the list");
+        return;
+    };
+    open_launch_target(ui, state, &path);
 }
 
 fn install_menu(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
@@ -997,14 +1128,14 @@ fn install_menu(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
         file_menu.append(Some("Reopen"), None);
     } else {
         let recent_menu = gio::Menu::new();
-        for path in &recent {
-            recent_menu.append(Some(&path.display().to_string()), Some("win.open-recent"));
+        for (index, path) in recent.iter().enumerate() {
+            recent_menu.append(
+                Some(&path.display().to_string()),
+                Some(&format!("win.open-recent.{index}")),
+            );
         }
-        let clear = gio::MenuItem::new(None, Some("separator"));
-        // The separator cannot carry an action, so it stays a plain item and
-        // "Clear List" closes the group.
+        recent_menu.append_item(&gio::MenuItem::new(None, Some("separator")));
         recent_menu.append(Some("_Clear List"), Some("win.clear-recent"));
-        let _ = clear;
         file_menu.append_submenu(Some("Re_open"), &recent_menu);
     }
     file_menu.append_item(&gio::MenuItem::new(None, Some("separator")));
@@ -1036,7 +1167,11 @@ fn install_menu(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     edit_menu.append_item(&gio::MenuItem::new(None, Some("separator")));
     edit_menu.append(Some("Insert _Date"), Some("win.insert-date"));
     edit_menu.append(Some("Complete _Code"), Some("win.complete"));
-    edit_menu.append(Some("Toggle _Breakpoint"), Some("win.toggle-breakpoint"));
+    edit_menu.append_item(&gio::MenuItem::new(None, Some("separator")));
+    // Dev-C++ files these under Edit → Bookmarks (F2 / Shift+F2), and keeps
+    // the breakpoint in the Debug menu only.
+    edit_menu.append(Some("Toggle _Bookmark"), Some("win.toggle-bookmark"));
+    edit_menu.append(Some("Goto _Next Bookmark"), Some("win.edit-goto-bookmark"));
     menu.append_submenu(Some("_Edit"), &edit_menu);
 
     // --- Search ------------------------------------------------------------
@@ -1064,6 +1199,10 @@ fn install_menu(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     view_menu.append(Some("_Project Manager"), Some("win.toggle-project-manager"));
     view_menu.append(Some("_Output & Debug"), Some("win.toggle-output-panel"));
     view_menu.append(Some("Status _Bar"), Some("win.toggle-statusbar"));
+    view_menu.append_item(&gio::MenuItem::new(None, Some("separator")));
+    // Dev-C++'s View → To-Do opens the panel; the list itself refreshes on
+    // demand, because no file watcher tells us a TODO was typed.
+    view_menu.append(Some("Refresh _To-Do List"), Some("win.refresh-todo"));
     view_menu.append(Some("Editor Con_figuration…"), Some("win.editor-config"));
     menu.append_submenu(Some("_View"), &view_menu);
 
@@ -1189,6 +1328,25 @@ fn install_project_tree(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
             };
             if candidate.is_file() {
                 open_file(&ui_tree, &state_tree, &candidate);
+            }
+        });
+    // To-Do list: a click opens the file and moves the caret to the marker,
+    // like Dev-C++'s To-Do tab.
+    let ui_todo = Rc::clone(ui);
+    let state_todo = Rc::clone(state);
+    ui.todo_panel
+        .view
+        .connect_row_activated(move |_view, path, _| {
+            // `row_activated` hands a tree path of digits, e.g. "0" or "3".
+            let Some(index) = path.indices().first().map(|index| *index as usize) else {
+                return;
+            };
+            let Some((file, line)) = ui_todo.todo_panel.target_at(index) else {
+                return;
+            };
+            open_file(&ui_todo, &state_todo, &file);
+            if let Some(editor) = current_editor(&ui_todo, &state_todo) {
+                editor.goto_line(line);
             }
         });
 }
@@ -1733,6 +1891,8 @@ fn create_project_from_wizard(
                 ui.class_panel.set_index(&symbol_index);
                 *state.borrow_mut().index.borrow_mut() = symbol_index;
                 state.borrow_mut().project = Some(project);
+                refresh_todo(ui, state);
+                remember_project(ui, state, &dev_path);
                 panels::set_status(&ui.statusbar, "Project created");
                 dialog.close();
                 open_project_sources(ui, state);
@@ -1846,6 +2006,8 @@ fn action_open_now(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
                                 ui.class_panel.set_index(&index);
                                 *state.borrow_mut().index.borrow_mut() = index;
                                 state.borrow_mut().project = Some(project);
+                                refresh_todo(&ui, &state);
+                                remember_project(&ui, &state, &path);
                                 panels::set_status(&ui.statusbar, "Project opened");
                                 open_project_sources(&ui, &state);
                             }
@@ -1957,6 +2119,40 @@ fn index_for(project: &Project) -> SymbolIndex {
         .map(|u| u.absolute_path(&project.directory()))
         .collect();
     SymbolIndex::build(&files)
+}
+
+/// Scans the project's units for to-do markers, in file order.
+///
+/// Dev-C++ refreshes this list when a project opens and on demand; a unit
+/// that cannot be read is skipped — a missing permission must not blank the
+/// whole list.
+fn todo_entries(project: &Project) -> Vec<devcpp_core::todo::Entry> {
+    project
+        .units
+        .iter()
+        .flat_map(|unit| {
+            let path = unit.absolute_path(&project.directory());
+            let text = std::fs::read_to_string(&path).ok()?;
+            Some(devcpp_core::todo::scan(&path, &text))
+        })
+        .flatten()
+        .collect()
+}
+
+/// Rebuilds the To-Do panel from the current project.
+fn refresh_todo(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
+    let entries = state
+        .borrow()
+        .project
+        .as_ref()
+        .map(todo_entries)
+        .unwrap_or_default();
+    ui.todo_panel.set_entries(&entries);
+    if entries.is_empty() {
+        panels::set_status(&ui.statusbar, "No to-do markers in this project");
+    } else {
+        panels::set_status(&ui.statusbar, &format!("{} to-do marker(s)", entries.len()));
+    }
 }
 
 /// Refreshes the Tool Manager list from the current tool set.
@@ -2508,13 +2704,18 @@ fn relative_to(path: &Path, project_file: &Path) -> String {
         .to_string()
 }
 
+/// Dev-C++'s Editor Options, reduced to the settings this editor honours.
+///
+/// The original has 11 tabs of behaviour we do not model; a toggle nothing
+/// reads is worse than a missing one, so every checkbox here maps to a
+/// field `Editor::apply_editor_config` consumes.
 fn show_editor_config_dialog(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     let cfg = state.borrow().config.editor.clone();
     let dialog = gtk::Window::builder()
         .title("Editor options")
         .transient_for(&ui.window)
         .modal(true)
-        .default_width(360)
+        .default_width(420)
         .build();
     let grid = gtk::Grid::builder()
         .row_spacing(8)
@@ -2530,10 +2731,82 @@ fn show_editor_config_dialog(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     numbers.set_active(cfg.show_line_numbers);
     let auto = gtk::CheckButton::with_label("Auto save");
     auto.set_active(cfg.autosave_enabled);
-    for (row, w) in [tab, wrap, ws, numbers, auto].iter().enumerate() {
-        grid.attach(w, 0, row as i32, 1, 1);
+    let margin = gtk::CheckButton::with_label("Show right margin");
+    margin.set_active(cfg.right_margin_visible);
+    let smart = gtk::CheckButton::with_label("Smart home/end");
+    smart.set_active(cfg.smart_home_end);
+    let braces = gtk::CheckButton::with_label("Highlight matching braces");
+    braces.set_active(cfg.brace_matching);
+    let trim = gtk::CheckButton::with_label("Trim trailing whitespace on save");
+    trim.set_active(cfg.trailing_ws_trim);
+    let autosave = gtk::SpinButton::with_range(1.0, 3600.0, 1.0);
+    autosave.set_value(cfg.autosave_interval as f64);
+    let margin_column = gtk::SpinButton::with_range(0.0, 500.0, 1.0);
+    margin_column.set_value(cfg.right_margin_position as f64);
+    for (row, w) in [
+        &tab, &wrap, &ws, &numbers, &auto, &margin, &smart, &braces, &trim,
+    ]
+    .iter()
+    .enumerate()
+    {
+        grid.attach(*w, 0, row as i32, 1, 1);
     }
-    dialog.set_child(Some(&grid));
+    // Dev-C++ labels these two "Auto save interval (seconds)" and "Margin
+    // position", right of the toggles they belong to.
+    grid.attach(
+        &gtk::Label::new(Some("Auto save interval (s) =")),
+        1,
+        4,
+        1,
+        1,
+    );
+    grid.attach(&autosave, 2, 4, 1, 1);
+    grid.attach(&gtk::Label::new(Some("Right margin column =")), 1, 5, 1, 1);
+    grid.attach(&margin_column, 2, 5, 1, 1);
+
+    let buttons = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(8)
+        .halign(gtk::Align::End)
+        .build();
+    let cancel = gtk::Button::with_label("Cancel");
+    let ok = gtk::Button::with_label("OK");
+    buttons.append(&cancel);
+    buttons.append(&ok);
+    let state_save = Rc::clone(state);
+    let vertical = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(12)
+        .margin_top(12)
+        .margin_bottom(12)
+        .margin_start(12)
+        .margin_end(12)
+        .build();
+    vertical.append(&grid);
+    vertical.append(&buttons);
+    dialog.set_child(Some(&vertical));
+
+    let weak = dialog.clone();
+    cancel.connect_clicked(move |_| weak.destroy());
+    let weak = dialog.clone();
+    ok.connect_clicked(move |_| {
+        let mut config = state_save.borrow().config.clone();
+        config.editor.insert_spaces = tab.is_active();
+        config.editor.word_wrap = wrap.is_active();
+        config.editor.show_whitespace = ws.is_active();
+        config.editor.show_line_numbers = numbers.is_active();
+        config.editor.autosave_enabled = auto.is_active();
+        config.editor.right_margin_visible = margin.is_active();
+        config.editor.smart_home_end = smart.is_active();
+        config.editor.brace_matching = braces.is_active();
+        config.editor.trailing_ws_trim = trim.is_active();
+        config.editor.autosave_interval = autosave.value() as u16;
+        config.editor.right_margin_position = margin_column.value() as u16;
+        weak.destroy();
+        state_save
+            .borrow_mut()
+            .apply_editor_settings(&config.editor);
+    });
     dialog.present();
 }
 

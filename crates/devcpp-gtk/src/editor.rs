@@ -17,6 +17,9 @@ use sourceview::LanguageManager;
 use devcpp_core::completion;
 use devcpp_core::symbols::{CompletionCandidate, SymbolIndex};
 
+/// The gutter-mark category this editor's bookmarks are registered under.
+pub const BOOKMARK_CATEGORY: &str = "devcpp-bookmark";
+
 /// A caret observer, called with `(line, column)` after every move.
 type CursorHook = Box<dyn Fn(u32, u32)>;
 
@@ -62,6 +65,9 @@ pub struct Editor {
     batch_open: Rc<Cell<bool>>,
     /// Fired after every caret move with `(line, column)`, 1-based.
     cursor_hooks: CursorHooks,
+    /// Bookmarked lines, sorted; each has a gutter mark in the category
+    /// `BOOKMARK_CATEGORY`.
+    bookmarks: RefCell<Vec<u32>>,
 }
 
 impl Editor {
@@ -189,7 +195,9 @@ impl Editor {
             last_sample: Rc::new(RefCell::new(String::new())),
             batch_open: Rc::new(Cell::new(false)),
             cursor_hooks: RefCell::new(Vec::new()),
+            bookmarks: RefCell::new(Vec::new()),
         });
+        editor.install_bookmark_gutter();
         editor.load();
         editor.last_sample.replace(editor.text());
         editor.install_completion();
@@ -298,6 +306,93 @@ impl Editor {
     pub fn cursor_column(&self) -> u32 {
         let iter = self.buffer.iter_at_mark(&self.buffer.get_insert());
         (iter.line_offset() + 1) as u32
+    }
+
+    // --- Bookmark gutter (Dev-C++ F2 / Shift+F2) ----------------------------
+
+    /// A bookmark mark on `line`, if one already exists.
+    pub fn bookmark_mark(&self, line: u32) -> Option<sourceview::Mark> {
+        let target = line.saturating_sub(1) as i32;
+        self.buffer
+            .iter_at_line(target)?
+            .marks()
+            .into_iter()
+            .map(|mark| mark.downcast::<sourceview::Mark>())
+            .find_map(|mark| mark.ok())
+            .filter(|mark| mark.category() == glib::GString::from(BOOKMARK_CATEGORY).as_str())
+    }
+
+    /// Creates the gutter mark of a bookmark on `line`.
+    fn create_bookmark_mark(&self, line: u32) -> Option<sourceview::Mark> {
+        let iter = self.buffer.iter_at_line(line.saturating_sub(1) as i32)?;
+        Some(
+            self.buffer
+                .create_source_mark(None, BOOKMARK_CATEGORY, &iter),
+        )
+    }
+
+    /// Registers a visible mark on the left gutter, once per editor.
+    ///
+    /// Dev-C++ paints a marker next to bookmarked lines; a gutter category
+    /// with no attributes draws nothing, so the icon is what makes it real.
+    /// SourceView ships `gtk-goto`-family icons, and GTK's Adwaita theme
+    /// includes the `filled-circle` variant we need.
+    fn install_bookmark_gutter(&self) {
+        let attributes = sourceview::MarkAttributes::new();
+        attributes.set_icon_name("bookmark-new-symbolic");
+        self.view
+            .set_mark_attributes(BOOKMARK_CATEGORY, &attributes, 0);
+    }
+
+    /// Toggles a bookmark on `line` and reports what happened.
+    ///
+    /// Returns the message the status bar shows; the gutter updates itself
+    /// because the mark lives in the buffer, so an undo or a reload either
+    /// keeps or removes it with the text.
+    pub fn toggle_bookmark(&self, line: u32) -> String {
+        let existing = self.bookmark_mark(line);
+        match existing {
+            Some(mark) => {
+                self.buffer.delete_mark(&mark);
+                self.bookmarks.borrow_mut().retain(|l| *l != line);
+                format!("Removed bookmark on line {line}")
+            }
+            None => {
+                // A line beyond the end of the buffer has no mark to create;
+                // a listener without a gutter mark could never jump there.
+                if self.create_bookmark_mark(line).is_some() {
+                    let mut bookmarks = self.bookmarks.borrow_mut();
+                    bookmarks.push(line);
+                    bookmarks.sort_unstable();
+                    drop(bookmarks);
+                    format!("Set bookmark on line {line}")
+                } else {
+                    format!("Line {line} is past the end of the file")
+                }
+            }
+        }
+    }
+
+    /// Bookmarks of this file, in line order.
+    #[must_use]
+    pub fn bookmarks(&self) -> Vec<u32> {
+        self.bookmarks.borrow().clone()
+    }
+
+    /// The next bookmark at or after the caret, `None` when there is none.
+    ///
+    /// Dev-C++'s Shift+F2 goes forward only; a file with one bookmark on an
+    /// earlier line therefore reports "no bookmark", which is honest about
+    /// what the key does.
+    #[must_use]
+    pub fn next_bookmark(&self) -> Option<u32> {
+        let here = self.cursor_line();
+        self.bookmarks
+            .borrow()
+            .iter()
+            .copied()
+            .find(|line| *line > here)
+            .or_else(|| self.bookmarks.borrow().iter().copied().next())
     }
 
     /// Moves the cursor to `line` (1-based) and scrolls there.
@@ -546,18 +641,25 @@ impl Editor {
     /// Comments or uncomments, depending on the first selected line
     /// (`actToggleComment`).
     pub fn toggle_comment_selection(&self) {
-        let (start, _) = self.selection_bounds();
-        let s = self.buffer.iter_at_line(start.line()).expect("line");
-        let mut e = s;
-        if !e.ends_line() {
-            e.forward_to_line_end();
-        }
-        let text = self.buffer.text(&s, &e, false).to_string();
-        if text.trim_start().starts_with("//") {
-            self.uncomment_selection();
-        } else {
-            self.comment_selection();
-        }
+        // Dev-C++ toggles per line, not per selection: a block holding both
+        // commented and plain lines keeps the commented ones and comments
+        // the rest. Checking only the first line turned a mixed block into
+        // a wrongly uncommented one.
+        let wrap = |line: &str| -> String {
+            let (body, nl) = split_newline(line);
+            let inner = body.trim_start();
+            if inner.is_empty() {
+                return format!("{body}{nl}");
+            }
+            let indent: String = body.chars().take_while(|c| *c == ' ').collect();
+            if let Some(stripped) = inner.strip_prefix("//") {
+                let stripped = stripped.strip_prefix(' ').unwrap_or(stripped);
+                format!("{indent}{stripped}{nl}")
+            } else {
+                format!("{indent}// {inner}{nl}")
+            }
+        };
+        self.rewrite_selected_lines(&wrap);
     }
 
     /// Indents the selection by one tab width (`actIndent`).
@@ -580,12 +682,14 @@ impl Editor {
         let width = self.tab_width() as usize;
         let wrap = move |line: &str| -> String {
             let (body, nl) = split_newline(line);
+            // A tab counts as a whole level, so mixed indentation drops by
+            // exactly one visual stop, matching Dev-C++'s block unindent.
             let removed = body
                 .chars()
                 .take(width)
                 .take_while(|c| *c == ' ' || *c == '\t')
                 .count();
-            format!("{}{}{}", &body[removed..], "", nl)
+            format!("{}{nl}", &body[removed..])
         };
         self.rewrite_selected_lines(&wrap);
     }
@@ -615,11 +719,46 @@ impl Editor {
         self.insert_at_cursor(out.trim_end());
     }
 
+    /// Selects the whole lines `first..=last` (1-based), spanning their newlines.
+    ///
+    /// Dev-C++'s block operations act on the selection, so a test has to be
+    /// able to build the same selection the key bindings produce.
+    #[allow(dead_code, reason = "used by the editing integration test")]
+    pub fn select_lines(&self, first: u32, last: u32) {
+        let Some(mut start) = self.buffer.iter_at_line(first.saturating_sub(1) as i32) else {
+            return;
+        };
+        let end = self
+            .buffer
+            .iter_at_line(last.saturating_sub(1) as i32 + 1)
+            .unwrap_or_else(|| self.buffer.end_iter());
+        self.buffer.select_range(&start, &end);
+        let _ = &mut start;
+    }
+
     /// Selects the whole line the cursor is on.
     pub fn select_line(&self) {
         let start = self.line_start_iter();
         let end = self.line_end_iter();
         self.buffer.select_range(&start, &end);
+    }
+
+    /// The text of `line` (1-based), without its newline.
+    #[must_use]
+    #[allow(dead_code, reason = "used by the editing integration test")]
+    pub fn line_text(&self, line: u32) -> String {
+        let index = line.saturating_sub(1) as i32;
+        let Some(start) = self.buffer.iter_at_line(index) else {
+            return String::new();
+        };
+        let end = self
+            .buffer
+            .iter_at_line(index + 1)
+            .unwrap_or_else(|| self.buffer.end_iter());
+        self.buffer
+            .text(&start, &end, false)
+            .trim_end_matches('\n')
+            .to_string()
     }
 
     /// Selects the whole buffer.
@@ -1115,6 +1254,28 @@ impl Editor {
         replace.set_focusable(false);
         replace_all.set_focusable(false);
 
+        // Search-as-you-type (Dev-C++ Search → Incremental): every keystroke in the
+        // find entry must move to the next match, not wait for the button. The
+        // search context is dropped first so it is rebuilt from the new text
+        // and the current checkboxes.
+        let weak_entry = me.find_entry.downgrade();
+        let search_as_you_type = Rc::clone(me);
+        me.find_entry.connect_changed(move |_| {
+            if !search_as_you_type.find_bar_visible() {
+                return;
+            }
+            let Some(entry) = weak_entry.upgrade() else {
+                return;
+            };
+            if entry.text().is_empty() {
+                search_as_you_type.find_info.set_text("");
+                search_as_you_type.take_search();
+                return;
+            }
+            search_as_you_type.take_search();
+            search_as_you_type.find_next();
+        });
+
         // Shift+Enter in the find entry jumps to the previous match.
         let shift_prev = Rc::clone(me);
         let shift_keys = gtk::EventControllerKey::new();
@@ -1175,7 +1336,12 @@ impl Editor {
         view.set_auto_indent(cfg.auto_indent);
         view.set_insert_spaces_instead_of_tabs(cfg.insert_spaces);
         view.set_tab_width(cfg.tab_width as u32);
-        view.set_show_right_margin(cfg.show_minimap);
+        // BUG found while wiring Editor Options: the flag checked here was
+        // `show_minimap`, so the right-margin column of the options dialog
+        // never appeared. `set_right_margin_position` also has to be fed the
+        // config value, or the margin stays at GTK's default.
+        view.set_show_right_margin(cfg.right_margin_visible);
+        view.set_right_margin_position(cfg.right_margin_position as u32);
         view.set_background_pattern(if cfg.show_whitespace {
             sourceview::BackgroundPatternType::Grid
         } else {

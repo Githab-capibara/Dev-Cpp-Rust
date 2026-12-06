@@ -5,7 +5,7 @@
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![Rust](https://img.shields.io/badge/rust-2021%20edition-orange.svg)](https://www.rust-lang.org)
 [![GTK4](https://img.shields.io/badge/GUI-GTK4%20%2B%20GtkSourceView%205-brightgreen.svg)](https://gtk.org)
-[![Tests](https://img.shields.io/badge/tests-103%20green-success.svg)](#проверки)
+[![Tests](https://img.shields.io/badge/tests-201%20green-success.svg)](#проверки)
 
 </div>
 
@@ -18,9 +18,9 @@ Embarcadero Dev-C++ 6.x: мгновенный запуск, нативный GTK
 
 | Компонент | Что делает |
 |-----------|------------|
-| `devcpp-core` | Мозг IDE без GUI: формат `.dev`, генератор Makefile, авто-детект тулчейна, парсер диагностик GCC/Clang, отладчик GDB MI-2, индекс символов (tree-sitter), комплишн, шаблоны проектов, Tool Manager, TOML-конфиг |
+| `devcpp-core` | Мозг IDE без GUI: формат `.dev`, генератор Makefile, авто-детект тулчейна, парсер диагностик GCC/Clang, отладчик GDB MI-2, индекс символов (tree-sitter), комплишн, шаблоны проектов, Tool Manager, сканер To-Do маркеров, TOML-конфиг |
 | `devcpp-cli` | Командная строка: создание проектов из шаблонов (`new`), сборка/запуск/отладка, информация о проекте и инструментах |
-| `devcpp-gtk` | Интерфейс GTK4 + GtkSourceView 5: меню, тулбар, дерево проекта, класс-браузер, редактор с вкладками (undo/redo, Find/Replace, комплишн), Compiler Output, Debug-панель, мастер «New Project», переход к ошибке кликом, Tool Manager, форматирование исходников, открытие проекта/файла из командной строки |
+| `devcpp-gtk` | Интерфейс GTK4 + GtkSourceView 5: меню, тулбар, дерево проекта, класс-браузер, редактор с вкладками (undo/redo, Find/Replace, комплишн), Compiler Output, Debug-панель, мастер «New Project», переход к ошибке кликом, Tool Manager, форматирование исходников, To-Do по проекту, применяемый диалог Editor Options, открытие проекта/файла из командной строки |
 
 Ключевая идея архитектуры — см. [docs/design/01-architecture.md](docs/design/01-architecture.md).
 

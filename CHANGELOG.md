@@ -5,6 +5,39 @@
 ## [Unreleased]
 
 ### Added
+- **To-Do list: маркеры по всему проекту, клик ведёт на строку.** Новый
+  `devcpp_core::todo::scan(&Path, &str)` — чистый парсер `TODO`/`FIXME`/
+  `XXX`, регистронезависимый, требующий границы слова с обеих сторон
+  (`TOTAL_TODO` и `UNFIXME` не считается), с резом разделителей
+  `:`/`-`/`(` и терминатора `*/`, один маркер на строку. Панель
+  `panels::TodoPanel` — четыре видимые колонки (marker/file/line/text) плюс
+  скрытые путь и номер строки, по которым клик открывает файл и ставит
+  каретку. Список пересобирается при открытии/создании проекта и по
+  View → Refresh To-Do List. Тесты: `tests/todo_panel.rs` (7) и
+  `devcpp-core --lib todo` (8).
+- **View → Refresh To-Do List:** действие `win.refresh-todo` + пункт меню,
+  потому что файлового watcher'а в клоне нет, а молча устаревший список
+  обманывает сильнее пустого.
+- **Диалог Editor Options применяет настройки.** OK собирает `Config`,
+  пишет его через `Config::save()` и вызывает
+  `AppState::apply_editor_settings`, который перезапускает
+  `Editor::apply_editor_config` для каждого открытого редактора. Диалог
+  наконец-то не декорация: правки видны сразу и выживают перезапуск.
+- **Editor Options — 9 рабочих переключателей:** insert spaces, word wrap,
+  whitespace, line numbers, auto save, right margin, smart home/end,
+  matching braces, trailing-whitespace trim, плюс spin'ы интервала
+  автосохранения и столбца правого поля.
+
+### Fixed
+- **Правый маржин не появлялся никогда:** `apply_editor_config` подавал
+  `set_show_right_margin(cfg.show_minimap)` вместо `right_margin_visible`,
+  а `right_margin_position` не использовался. Теперь читаются оба поля.
+- **Toggle Comment снимал маркер со смешанного выделения.** Проверялась
+  только первая строка, поэтому блок из закомментированных и обычных
+  строк оставлял половину строк без `//`. Toggle теперь построчный.
+- **AppState::apply_editor_settings** — новый метод (ADR-16).
+
+### Added
 - **Статусбар: `Line: X Col: Y` + итог сборки.** Новое поле `cursor_field`
   в правой части строки состояния (как в Dev-C++), обновляется через
   `Editor::on_cursor_moved` — подписку на `notify::cursor-position`, так что
@@ -18,7 +51,7 @@
   чистый сбор без summary, `clear` сбрасывает, click-target выживает;
   `tests/find_files.rs` (4) — `goto_column` по hit, кламп столбца,
   результаты из файлов проекта, тумблеры case/whole-word.
-  Итого 171 тест.
+  Итого 201 тест.
 - **Диалог Compiler Options достиг паритета с оригиналом:** 25 опций
   `OptionDef` из `Source/devCFG.pas` (C/C++/Linker, checkbox и dropdown),
   применённые `settings` пишутся в `CompilerSettings=` на `.dev` при Apply.

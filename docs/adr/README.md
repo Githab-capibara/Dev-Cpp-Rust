@@ -21,3 +21,5 @@
 | [12. Find/Replace — бар и `SearchContext`](12-find-replace-bar.md) | Немодальный поиск/замена на стороне GtkSourceView | Accepted |
 | [13. Tool Manager и форматирование исходников](13-tool-manager-and-formatting.md) | Внешние инструменты `.dev`-моделью, `clang-format`/`astyle` через stdin | Accepted |
 | [14. Rebuild All, Clean, Syntax Check через `RunMode`](14-execute-menu-rebuild-clean-syntax-check.md) | Три режима меню Execute, цели make без гонки `-j`, проверка синтаксиса мимо make | Accepted |
+| [15. To-Do — парсер в core, панель в GTK](15-todo-list-core-parser-gtk-panel.md) | Маркеры `TODO`/`FIXME`/`XXX`, чистый скан в `devcpp-core`, клик по строке ведёт на файл | Accepted |
+| [16. Editor Options с применением и инкрементальный поиск](16-editor-options-dialog-and-incremental-search.md) | OK диалога пишет конфиг и переприменяет к редакторам; найден баг правого маржина | Accepted |

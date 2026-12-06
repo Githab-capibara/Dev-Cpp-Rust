@@ -422,6 +422,117 @@ fn add_text_column(view: &gtk::TreeView, title: &str, index: i32) {
     view.append_column(&column);
 }
 
+/// The To-Do list panel (Dev-C++ View → To-Do).
+pub struct TodoPanel {
+    /// The scrolled tree view.
+    pub widget: gtk::ScrolledWindow,
+    /// The tree view.
+    pub view: gtk::TreeView,
+    /// Columns: marker, file, line, text.
+    pub store: gtk::TreeStore,
+    /// The entries shown, in scan order.
+    pub entries: RefCell<Vec<devcpp_core::todo::Entry>>,
+}
+
+impl TodoPanel {
+    /// Creates an empty panel.
+    #[must_use]
+    pub fn new() -> Self {
+        let store = gtk::TreeStore::new(&[
+            // 0: the marker as written (`TODO`, `fixme`).
+            String::static_type(),
+            // 1: the file the marker sits in.
+            String::static_type(),
+            // 2: the line number, as text.
+            String::static_type(),
+            // 3: the entry text.
+            String::static_type(),
+            // 4 and 5: the path and line the click handler reads.
+            String::static_type(),
+            String::static_type(),
+        ]);
+        let view = gtk::TreeView::builder()
+            .model(&store)
+            .headers_visible(true)
+            .build();
+        let renderer = gtk::CellRendererText::new();
+        for (title, column) in [("Marker", 0), ("File", 1), ("Line", 2), ("Description", 3)] {
+            let cell = gtk::TreeViewColumn::new();
+            cell.set_title(title);
+            cell.pack_start(&renderer, true);
+            cell.add_attribute(&renderer, "text", column);
+            cell.set_expand(title == "Description");
+            view.append_column(&cell);
+        }
+        // Path and line are data for the click handler, not for the eye: two
+        // invisible columns keep the row self-describing.
+        for _ in 0..2 {
+            let cell = gtk::TreeViewColumn::new();
+            cell.set_visible(false);
+            view.append_column(&cell);
+        }
+        let scroller = gtk::ScrolledWindow::builder()
+            .hexpand(true)
+            .vexpand(true)
+            .child(&view)
+            .build();
+        Self {
+            widget: scroller,
+            view,
+            store,
+            entries: RefCell::new(Vec::new()),
+        }
+    }
+
+    /// Replaces the panel's content with `entries`.
+    pub fn set_entries(&self, entries: &[devcpp_core::todo::Entry]) {
+        self.store.clear();
+        self.entries.borrow_mut().clear();
+        for entry in entries {
+            self.entries.borrow_mut().push(entry.clone());
+            let row = self.store.append(None);
+            // String is the store's column type for every field, including
+            // the line number, so the click handler parses one text value
+            // instead of keeping its own line counter.
+            let file = entry.file.to_string_lossy().to_string();
+            let line = entry.line.to_string();
+            self.store.set(
+                &row,
+                &[
+                    (0, &entry.marker),
+                    (1, &file),
+                    (2, &line),
+                    (3, &entry.text),
+                    (4, &file),
+                    (5, &line),
+                ],
+            );
+        }
+    }
+
+    /// The entry at `index`, `None` when the row is past the list.
+    #[must_use]
+    pub fn entry_at(&self, index: usize) -> Option<devcpp_core::todo::Entry> {
+        self.entries.borrow().get(index).cloned()
+    }
+
+    /// The path and line the row at `index` carries.
+    ///
+    /// Dev-C++'s To-Do list opens the file and moves the caret to the marker;
+    /// both come from the row, so the panel cannot drift from what it shows.
+    #[must_use]
+    pub fn target_at(&self, index: usize) -> Option<(PathBuf, u32)> {
+        let entry = self.entry_at(index)?;
+        Some((entry.file, entry.line))
+    }
+}
+
+impl Default for TodoPanel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Shows a GTK error dialog.
 pub fn show_error(parent: &gtk::ApplicationWindow, title: &str, message: &str) {
     let dialog = gtk::MessageDialog::builder()
