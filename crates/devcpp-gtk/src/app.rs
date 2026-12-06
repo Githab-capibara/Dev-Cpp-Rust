@@ -15,13 +15,16 @@ use devcpp_core::symbols::SymbolIndex;
 use devcpp_core::templates;
 use devcpp_core::toolchain::Toolchain;
 
+use crate::compiler_options_dialog::show_compiler_options;
 use crate::editor::Editor;
 use crate::panels::{self, ClassPanel, DebugPanel, OutputPanel, ProjectPanel};
+use crate::panels::{show_error, show_info};
+use crate::project_options::show_project_options;
 
 /// Shared application state.
-struct AppState {
+pub(crate) struct AppState {
     /// The currently open project.
-    project: Option<Project>,
+    pub(crate) project: Option<Project>,
     /// Open editors, in tab order.
     editors: Vec<Rc<Editor>>,
     /// The project symbol index.
@@ -262,10 +265,10 @@ fn install_window_keys(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
 }
 
 /// The widgets the actions operate on.
-struct Ui {
-    window: gtk::ApplicationWindow,
+pub(crate) struct Ui {
+    pub(crate) window: gtk::ApplicationWindow,
     notebook: gtk::Notebook,
-    project_panel: Rc<ProjectPanel>,
+    pub(crate) project_panel: Rc<ProjectPanel>,
     class_panel: Rc<ClassPanel>,
     output_panel: Rc<OutputPanel>,
     debug_panel: Rc<DebugPanel>,
@@ -293,6 +296,11 @@ const ACCELERATORS: &[(&str, &str)] = &[
     ("toggle-breakpoint", "F2"),
     ("find", "<Control>f"),
     ("replace", "<Control>h"),
+    // F3 is Dev-C++'s "Search again" (next hit, no dialog); Shift+F3 goes back.
+    ("find-next", "F3"),
+    ("find-prev", "<Shift>F3"),
+    ("find-in-files", "<Control><Shift>f"),
+    ("goto-function", "<Control>g"),
     ("format", "<Shift><Control>f"),
     ("cut", "<Control>x"),
     ("copy", "<Control>c"),
@@ -459,6 +467,14 @@ fn install_actions(app: &gtk::Application, ui: &Rc<Ui>, state: &Rc<RefCell<AppSt
         }),
     );
 
+    // --- Search: find in files (whole project, not just this buffer) --------
+    let ui_fif = ui.clone();
+    let state_fif = state.clone();
+    add(
+        "find-in-files",
+        Box::new(move || show_find_in_files(&ui_fif, &state_fif)),
+    );
+
     let ui_cut = ui.clone();
     let state_cut = state.clone();
     add(
@@ -584,6 +600,14 @@ fn install_actions(app: &gtk::Application, ui: &Rc<Ui>, state: &Rc<RefCell<AppSt
     add(
         "goto-error",
         Box::new(move || goto_first_error(&ui_goto, &state_goto)),
+    );
+
+    // --- Search: go to function (project symbol index) --------------------
+    let ui_gfunc = ui.clone();
+    let state_gfunc = state.clone();
+    add(
+        "goto-function",
+        Box::new(move || show_goto_function_dialog(&ui_gfunc, &state_gfunc)),
     );
 
     let state_run_dbg = state.clone();
@@ -741,12 +765,46 @@ fn install_actions(app: &gtk::Application, ui: &Rc<Ui>, state: &Rc<RefCell<AppSt
         }),
     );
 
+    // --- Tools: compiler options dialog ----------------------------------
+    let ui_comp_opts = ui.clone();
+    let state_comp_opts = state.clone();
+    add(
+        "compiler-options",
+        Box::new(move || show_compiler_options(&ui_comp_opts, &state_comp_opts)),
+    );
+
     // --- View: editor option toggles --------------------------------------
     let ui_cfg = ui.clone();
     let state_cfg = state.clone();
     add(
         "editor-config",
         Box::new(move || show_editor_config_dialog(&ui_cfg, &state_cfg)),
+    );
+
+    // --- Project -----------------------------------------------------------
+    let ui_proj = ui.clone();
+    let state_proj = state.clone();
+    add(
+        "project-options",
+        Box::new(move || show_project_options(&ui_proj, &state_proj)),
+    );
+    let ui_unit = ui.clone();
+    let state_unit = state.clone();
+    add(
+        "new-unit",
+        Box::new(move || add_project_file(&ui_unit, &state_unit)),
+    );
+    let ui_addfile = ui.clone();
+    let state_addfile = state.clone();
+    add(
+        "add-file",
+        Box::new(move || add_project_file(&ui_addfile, &state_addfile)),
+    );
+    let ui_rmfile = ui.clone();
+    let state_rmfile = state.clone();
+    add(
+        "remove-file",
+        Box::new(move || remove_project_file(&ui_rmfile, &state_rmfile)),
     );
 
     // View menu toggles: (action name, current value of the field). The field
@@ -971,8 +1029,10 @@ fn install_menu(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     search_menu.append(Some("_Replace…"), Some("win.replace"));
     search_menu.append(Some("Find _Next"), Some("win.find-next"));
     search_menu.append(Some("Find _Previous"), Some("win.find-prev"));
+    search_menu.append(Some("_Find in Files…"), Some("win.find-in-files"));
     search_menu.append_item(&gio::MenuItem::new(None, Some("separator")));
     search_menu.append(Some("_Go to Line…"), Some("win.goto-line"));
+    search_menu.append(Some("Go to _Function…"), Some("win.goto-function"));
     menu.append_submenu(Some("_Search"), &search_menu);
 
     // --- View --------------------------------------------------------------
@@ -990,6 +1050,17 @@ fn install_menu(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     view_menu.append(Some("Status _Bar"), Some("win.toggle-statusbar"));
     view_menu.append(Some("Editor Con_figuration…"), Some("win.editor-config"));
     menu.append_submenu(Some("_View"), &view_menu);
+
+    // --- Project -----------------------------------------------------------
+    // Dev-C++ keeps unit management under Project; the clone had them
+    // scattered between File and the project tree's context menu.
+    let project_menu = gio::Menu::new();
+    project_menu.append(Some("_New Unit"), Some("win.new-unit"));
+    project_menu.append(Some("_Add File to Project…"), Some("win.add-file"));
+    project_menu.append(Some("_Remove File from Project"), Some("win.remove-file"));
+    project_menu.append_item(&gio::MenuItem::new(None, Some("separator")));
+    project_menu.append(Some("Project _Options…"), Some("win.project-options"));
+    menu.append_submenu(Some("_Project"), &project_menu);
 
     // --- Execute (Dev-C++ names it Execute; the clone says Build) ----------
     let build_menu = gio::Menu::new();
@@ -1032,6 +1103,7 @@ fn install_menu(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     if !state.borrow().config.tools.is_empty() {
         tools_menu.append_item(&gio::MenuItem::new(None, Some("separator")));
     }
+    tools_menu.append(Some("_Compiler Options…"), Some("win.compiler-options"));
     tools_menu.append(Some("_Format Source"), Some("win.format"));
     tools_menu.append(Some("_Toolchain…"), Some("win.tools"));
     tools_menu.append(Some("_Configure Tools…"), Some("win.configure-tools"));
@@ -2303,6 +2375,99 @@ fn close_tab(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, page: u32) {
 }
 
 /// Shows the editor configuration dialog (Dev-C++'s Editor Options).
+/// Adds an existing file to the open project (Project → Add File to Project).
+///
+/// Dev-C++'s "New Unit" opens the same chooser; on Linux both items do the
+/// only thing that makes sense — add the file to the project tree, then open
+/// it in the editor.
+pub fn add_project_file(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
+    if state.borrow().project.is_none() {
+        show_info(&ui.window, "No project", "Open a project first.");
+        return;
+    }
+    let dialog = gtk::FileChooserNative::builder()
+        .title("Add file to project")
+        .action(gtk::FileChooserAction::Open)
+        .accept_label("Add")
+        .transient_for(&ui.window)
+        .modal(true)
+        .build();
+    let ui_add = ui.clone();
+    let state_add = state.clone();
+    dialog.connect_response(move |dialog, response| {
+        if response == gtk::ResponseType::Accept {
+            if let Some(path) = dialog.file().and_then(|f| f.path()) {
+                let mut app_state = state_add.borrow_mut();
+                let Some(project) = app_state.project.as_mut() else {
+                    return;
+                };
+                // The stored path is relative to the project, like the `.dev`
+                // file's entries.
+                let stored = relative_to(&path, &project.file_name);
+                if !project.units.iter().any(|u| u.file_name == stored) {
+                    project.add_unit(devcpp_core::project::Unit {
+                        file_name: stored,
+                        ..devcpp_core::project::Unit::default()
+                    });
+                    let project = app_state.project.clone().expect("project exists");
+                    ui_add.project_panel.set_project(&project);
+                    if let Err(e) = project.save() {
+                        show_error(&ui_add.window, "Cannot save project", &e.to_string());
+                    }
+                }
+                drop(app_state);
+                open_file(&ui_add, &state_add, &path);
+            }
+        }
+        dialog.destroy();
+    });
+    dialog.show();
+}
+
+/// Removes the current file from the project (Project → Remove File).
+pub fn remove_project_file(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
+    let path = current_editor(ui, state).map(|e| e.path.borrow().clone());
+    let Some(path) = path else {
+        show_info(
+            &ui.window,
+            "Nothing to remove",
+            "Open a project file first.",
+        );
+        return;
+    };
+    let mut app_state = state.borrow_mut();
+    let Some(project) = app_state.project.as_mut() else {
+        return;
+    };
+    let stored = relative_to(&path, &project.file_name);
+    let before = project.units.len();
+    project.units.retain(|u| u.file_name != stored);
+    if project.units.len() == before {
+        return;
+    }
+    let project = app_state.project.clone().expect("project exists");
+    ui.project_panel.set_project(&project);
+    if let Err(e) = project.save() {
+        show_error(&ui.window, "Cannot save project", &e.to_string());
+    }
+}
+
+/// Stores `path` relative to the project directory when possible.
+fn relative_to(path: &Path, project_file: &Path) -> String {
+    let Some(folder) = project_file.parent() else {
+        return path.display().to_string();
+    };
+    let full = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        folder.join(path)
+    };
+    full.strip_prefix(folder)
+        .unwrap_or(&full)
+        .display()
+        .to_string()
+}
+
 fn show_editor_config_dialog(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     let cfg = state.borrow().config.editor.clone();
     let dialog = gtk::Window::builder()
@@ -2359,6 +2524,265 @@ fn show_watch_dialog(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
         }
         dialog.close();
     });
+    dialog.present();
+}
+
+/// "Find in files" (Dev-C++ Search → Find in files): searches every unit of
+/// the open project, not just the current buffer. The original stops at the
+/// current file's matches when its find bar is active; this one always covers
+/// the project, because that is what the item name promises.
+fn show_find_in_files(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
+    let project_files = state
+        .borrow()
+        .project
+        .as_ref()
+        .map(|p| {
+            p.units
+                .iter()
+                .map(|unit| resolve_unit_path(p, &unit.file_name))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if project_files.is_empty() {
+        show_info(&ui.window, "No project", "Open a project first.");
+        return;
+    }
+    let dialog = gtk::Window::builder()
+        .title("Find in files")
+        .transient_for(&ui.window)
+        .modal(true)
+        .default_width(620)
+        .default_height(480)
+        .build();
+    let entry = gtk::Entry::builder()
+        .placeholder_text("Search for")
+        .hexpand(true)
+        .build();
+    let case = gtk::CheckButton::with_label("Match case");
+    let whole = gtk::CheckButton::with_label("Whole words only");
+    let results = gtk::ListBox::builder().build();
+    let status = gtk::Label::new(None);
+    status.set_xalign(0.0);
+    let scroll = gtk::ScrolledWindow::builder()
+        .hexpand(true)
+        .vexpand(true)
+        .child(&results)
+        .build();
+    let bar = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(6)
+        .margin_top(8)
+        .margin_bottom(8)
+        .margin_start(8)
+        .margin_end(8)
+        .build();
+    bar.append(&entry);
+    bar.append(&case);
+    bar.append(&whole);
+    bar.append(&scroll);
+    bar.append(&status);
+    dialog.set_child(Some(&bar));
+
+    /// The stored project directory, so relative unit names resolve like the
+    /// build does.
+    fn resolve_unit_path(
+        project: &devcpp_core::project::Project,
+        name: &str,
+    ) -> std::path::PathBuf {
+        let path = std::path::Path::new(name);
+        if path.is_absolute() {
+            return path.to_path_buf();
+        }
+        project
+            .file_name
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join(path)
+    }
+
+    let results_run = results.clone();
+    let status_run = status.clone();
+    let files_run = project_files.clone();
+    let entry_run = entry.clone();
+    let case_run = case.clone();
+    let whole_run = whole.clone();
+    let run = move || {
+        while let Some(child) = results_run.first_child() {
+            results_run.remove(&child);
+        }
+        let needle = entry_run.text().to_string();
+        if needle.is_empty() {
+            status_run.set_text("");
+            return;
+        }
+        let options = devcpp_core::search::Options {
+            case_sensitive: case_run.is_active(),
+            whole_word: whole_run.is_active(),
+        };
+        let mut total = 0usize;
+        for file in &files_run {
+            let Ok(text) = std::fs::read_to_string(file) else {
+                continue;
+            };
+            for hit in devcpp_core::search::find_all(&text, &needle, &options) {
+                total += 1;
+                let row = gtk::ListBoxRow::new();
+                row.set_child(Some(&gtk::Label::new(Some(&format!(
+                    "{}:{} {}",
+                    file.display(),
+                    hit.line + 1,
+                    hit.text.trim()
+                )))));
+                // The name carries the target as `path:line:column`, so the
+                // click handler needs no parallel vector to mirror it.
+                row.set_widget_name(&format!(
+                    "{}:{}:{}",
+                    file.display(),
+                    hit.line + 1,
+                    hit.column
+                ));
+                results_run.append(&row);
+            }
+        }
+        status_run.set_text(&format!("{total} hit(s) in {} file(s)", files_run.len()));
+    };
+
+    let run_entry = run.clone();
+    entry.connect_activate(move |_| run_entry());
+    let run_click = run.clone();
+    let search = gtk::Button::with_label("Find");
+    search.connect_clicked(move |_| run_click());
+    bar.append(&search);
+
+    let ui_go = ui.clone();
+    let state_go = state.clone();
+    let dialog_go = dialog.clone();
+    results.connect_row_activated(move |_list, row| {
+        let target = row.widget_name().to_string();
+        let mut parts = target.rsplitn(3, ':');
+        let Some(column) = parts.next() else {
+            return;
+        };
+        let Some(line) = parts.next() else {
+            return;
+        };
+        let Some(path) = parts.next() else {
+            return;
+        };
+        let Ok(line) = line.parse::<u32>() else {
+            return;
+        };
+        let column = column.parse::<u32>().unwrap_or(1);
+        open_file(&ui_go, &state_go, std::path::Path::new(path));
+        if let Some(editor) = current_editor(&ui_go, &state_go) {
+            editor.goto_line(line);
+            editor.goto_column(line, column);
+        }
+        dialog_go.close();
+    });
+
+    dialog.present();
+}
+
+/// "Go to function" (Dev-C++ Search → Goto function): a filterable list of
+/// every function and class of the indexed project, jumping to the chosen
+/// symbol's line. Unlike the original it searches the whole project, because
+/// the index is cheap to keep and scanning the disk per keystroke is not.
+fn show_goto_function_dialog(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
+    // Cloned into owned data: the symbol index outlives the dialog only as a
+    // borrow, and the closure in `connect_changed` would trap it.
+    let symbols = state
+        .borrow()
+        .index
+        .borrow()
+        .functions()
+        .into_iter()
+        .map(|s| (s.name.clone(), s.signature.clone(), s.file.clone(), s.line))
+        .collect::<Vec<_>>();
+    if symbols.is_empty() {
+        show_info(
+            &ui.window,
+            "No functions indexed",
+            "Open a project file first so the index has something to list.",
+        );
+        return;
+    }
+    let dialog = gtk::Window::builder()
+        .title("Go to function")
+        .transient_for(&ui.window)
+        .modal(true)
+        .default_width(420)
+        .default_height(480)
+        .build();
+    let entry = gtk::Entry::builder().placeholder_text("Filter").build();
+    let list = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::Single)
+        .build();
+    let scroll = gtk::ScrolledWindow::builder()
+        .hexpand(true)
+        .vexpand(true)
+        .child(&list)
+        .build();
+    let root = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(6)
+        .margin_top(8)
+        .margin_bottom(8)
+        .margin_start(8)
+        .margin_end(8)
+        .build();
+    root.append(&entry);
+    root.append(&scroll);
+    dialog.set_child(Some(&root));
+
+    /// One row per matching symbol. The row's name carries `file:line` so the
+    /// click handler can read the target back without keeping a parallel list.
+    fn fill(list: &gtk::ListBox, symbols: &[(String, Option<String>, PathBuf, u32)], needle: &str) {
+        while let Some(child) = list.first_child() {
+            list.remove(&child);
+        }
+        let needle = needle.to_lowercase();
+        for (name, signature, file, line) in symbols {
+            let label = match signature {
+                Some(sig) => format!("{name} - {sig}"),
+                None => name.clone(),
+            };
+            if !needle.is_empty() && !label.to_lowercase().contains(&needle) {
+                continue;
+            }
+            let row = gtk::ListBoxRow::new();
+            row.set_child(Some(&gtk::Label::new(Some(&label))));
+            row.set_widget_name(&format!("{}:{}", file.display(), line));
+            list.append(&row);
+        }
+    }
+
+    let list_filter = list.clone();
+    let symbols_filter = symbols.clone();
+    entry.connect_changed(move |entry| {
+        let needle = entry.text().to_string();
+        fill(&list_filter, &symbols_filter, &needle);
+    });
+    fill(&list, &symbols, "");
+
+    let ui_go = ui.clone();
+    let state_go = state.clone();
+    let dialog_go = dialog.clone();
+    list.connect_row_activated(move |_list, row| {
+        let target = row.widget_name().to_string();
+        let Some((file, line)) = target.rsplit_once(':') else {
+            return;
+        };
+        let Ok(line) = line.parse::<u32>() else {
+            return;
+        };
+        open_file(&ui_go, &state_go, std::path::Path::new(file));
+        if let Some(editor) = current_editor(&ui_go, &state_go) {
+            editor.goto_line(line);
+        }
+        dialog_go.close();
+    });
+
     dialog.present();
 }
 

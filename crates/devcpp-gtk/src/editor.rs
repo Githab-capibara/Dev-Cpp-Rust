@@ -255,12 +255,52 @@ impl Editor {
         (iter.line() + 1) as u32
     }
 
+    /// The cursor column, 1-based and counted in characters.
+    ///
+    /// Dev-C++'s status bar shows `Line: X Col: Y`, where Y is character
+    /// based; UTF-8 byte offsets would be off by the width of every
+    /// non-ASCII character.
+    #[must_use]
+    pub fn cursor_column(&self) -> u32 {
+        let iter = self.buffer.iter_at_mark(&self.buffer.get_insert());
+        (iter.line_offset() + 1) as u32
+    }
+
     /// Moves the cursor to `line` (1-based) and scrolls there.
     pub fn goto_line(&self, line: u32) {
         let target = line.saturating_sub(1);
         let Some(mut iter) = self.buffer.iter_at_line(target as i32) else {
             return;
         };
+        self.buffer.place_cursor(&iter);
+        self.view.scroll_to_iter(&mut iter, 0.25, false, 0.0, 0.0);
+    }
+
+    /// Moves the cursor to `line` and `column` (both 1-based), clamping a
+    /// column past the line's end.
+    ///
+    /// The find bar selects a match and leaves the caret at its start; a
+    /// command that only jumps to a line loses that, so "Find in files"
+    /// carrying `column` needs this.
+    pub fn goto_column(&self, line: u32, column: u32) {
+        let Some(start) = self.buffer.iter_at_line(line.saturating_sub(1) as i32) else {
+            self.goto_line(line);
+            return;
+        };
+        // Clamp to the line's own end so a hit column from another buffer
+        // cannot throw the caret onto the next line.
+        let limit = self.buffer.iter_at_line(start.line()).map_or_else(
+            || self.buffer.end_iter(),
+            |mut line| {
+                if line.forward_to_line_end() {
+                    line
+                } else {
+                    self.buffer.end_iter()
+                }
+            },
+        );
+        let mut iter = start;
+        iter.forward_chars((limit.offset() - start.offset()).min(column.saturating_sub(1) as i32));
         self.buffer.place_cursor(&iter);
         self.view.scroll_to_iter(&mut iter, 0.25, false, 0.0, 0.0);
     }

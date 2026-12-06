@@ -12,8 +12,10 @@
 #![allow(deprecated)]
 
 mod app;
+mod compiler_options_dialog;
 mod editor;
 mod panels;
+mod project_options;
 
 use anyhow::Result;
 

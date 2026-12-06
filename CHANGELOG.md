@@ -5,6 +5,32 @@
 ## [Unreleased]
 
 ### Added
+- **Диалог Compiler Options достиг паритета с оригиналом:** 25 опций
+  `OptionDef` из `Source/devCFG.pas` (C/C++/Linker, checkbox и dropdown),
+  применённые `settings` пишутся в `CompilerSettings=` на `.dev` при Apply.
+  `-std=` дополнен C11/C17/C++14/C++17/C++20 в формате `Label=Flag`
+  (индексы 1–4 не двигались — иначе сохранённый проект прочитался бы шибко).
+  Dev-C++'s `CompilerSettings` зависимость: `Step::matches` стал `pub`.
+  Новый модуль `crates/devcpp-gtk/src/compiler_options_dialog.rs`.
+  8 тестов в `tests/compiler_options.rs` — кодировки checkbox (0/1),
+  dropdown (индекс с 0 = «не выбрано»), разделение по шагам и
+  «linker-only не течёт в CFLAGS».
+- **Project → Add/Remove File и Project Options…** (`win.new-unit`,
+  `win.add-file`, `win.remove-file`, `win.project-options`): путь юнита
+  хранится относительно каталога проекта, как в `.dev`; панель проекта
+  перерисовывается, ошибки записи показываются через `show_error`.
+- **Search → Goto function и Find in files:** проектный индекс
+  `SymbolIndex` фильтруется в `ListBox` (по имени и сигнатуре), переход —
+  `open_file` + `goto_line`. «Find in files» читает все юниты проекта через
+  `devcpp_core::search::find_all` (case, whole word), результат несёт
+  `path:line:column` в имени строки, клик прыгает на `Editor::goto_column`.
+  `goto_column` зажимает столбец до конца строки, иначе чужой столбец
+  увёл бы каретку на следующую строку.
+- **Ускорения: `F3` / `Shift+F3` (Find Next/Previous) и
+  `Ctrl+Shift+F` / `Ctrl+G`** — «Search again» Dev-C++ без диалога.
+- **Парсер Find переехал в ядро** (`devcpp-core/src/search.rs`): `index_of`
+  и `find_all` — case/whole-word, столбцы в символах (UTF-8), оверлап without
+  double-report. 10 модульных тестов + 4 интеграционных (`tests/find_files.rs`).
 - **Шаблоны проекта расширены до паритета с Dev-C++:** Hello World, Hello World Input, OpenMP Sample, Threaded Sample (std::thread + std::mutex), File Editor. Каждый C++-шаблон компилируется системным g++ в интеграционном тесте, так что битый шаблон ломает сборку, а не пользователя.
 - **Меню закрыто до паритета с Dev-C++:** разделы File (Save All, Close, Close All, Reopen с Clear List), Edit (Delete, Select Line, Duplicate/Delete/Move Line, Comment/Uncomment/Toggle Comment, Indent/Unindent, Insert Date), Search (Find/Replace/Find Next/Find Previous/Go to Line) и View (Word Wrap, Whitespace, Project Manager, Output & Debug, Status Bar, Editor Configuration). Новый раздел Execute -> Parameters правит `options.cmd_line_args`, который и так уходит в аргументы запуска.
 - **View-переключатели — настоящие stateful-действия:** пункт несёт булево состояние, пишется в `config.editor` и применяется ко всем открытым редакторам, а не только к тому, что сейчас активен.

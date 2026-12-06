@@ -19,6 +19,7 @@ pub mod makefile;
 pub mod mi;
 pub mod paths;
 pub mod project;
+pub mod search;
 pub mod symbols;
 pub mod templates;
 pub mod toolchain;

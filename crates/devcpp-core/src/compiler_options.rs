@@ -73,7 +73,14 @@ impl Step {
     /// `-g3` and `-pg` are marked for all three, so they appear both in
     /// `CFLAGS`/`CXXFLAGS` and in `LDFLAGS`, exactly like the original's
     /// `IsLinker` column in the options table UI.
-    fn matches(self, opt: &OptionDef) -> bool {
+    /// Whether `opt` applies to this step.
+    ///
+    /// Dev-C++ marks an option with three flags (`IsC`, `IsCpp`, `IsLinker`);
+    /// `-g3` and `-pg` are marked for all three, so they appear both in
+    /// `CFLAGS`/`CXXFLAGS` and in `LDFLAGS`, exactly like the original's
+    /// `IsLinker` column in the options table UI. The dialog needs the same
+    /// test to split the table into per-step pages.
+    pub fn matches(self, opt: &OptionDef) -> bool {
         match self {
             Self::C => opt.is_c,
             Self::Cpp => opt.is_cpp,
@@ -203,6 +210,11 @@ pub const OPTIMIZE: &[&str] = &[
 pub const PTRWIDTH: &[&str] = &["", "32bit=m32", "64bit=m64"];
 
 /// `-std=` dialect choices.
+///
+/// The first four are the entries Dev-C++ 5.11 shipped and the `.dev`
+/// `CompilerSettings=` key of an existing project keeps pointing at them, so
+/// they must never move. Everything else is appended after them: the newer
+/// C and C++ standards the original's later builds also offer.
 pub const STD: &[&str] = &[
     "",
     "ISO C90=c90",
@@ -213,6 +225,16 @@ pub const STD: &[&str] = &[
     "GNU C99=gnu99",
     "GNU C++=gnu++98",
     "GNU C++11=gnu++11",
+    "ISO C11=c11",
+    "ISO C17=c17",
+    "GNU C11=gnu11",
+    "GNU C17=gnu17",
+    "ISO C++14=c++14",
+    "ISO C++17=c++17",
+    "ISO C++20=c++20",
+    "GNU C++14=gnu++14",
+    "GNU C++17=gnu++17",
+    "GNU C++20=gnu++20",
 ];
 
 /// Number of options in [`OPTION_DEFS`].
