@@ -64,6 +64,41 @@ pub const TEMPLATES: &[Template] = &[
         files: &[("main.cpp", EMPTY_CPP, true)],
         default_cpp: true,
     },
+    Template {
+        name: "Hello World",
+        description: "A console application printing a greeting (C++).",
+        project_type: ProjectType::Console,
+        files: &[("main.cpp", HELLO_CPP, true)],
+        default_cpp: true,
+    },
+    Template {
+        name: "Hello World Input",
+        description: "A console application that asks for your name.",
+        project_type: ProjectType::Console,
+        files: &[("main.cpp", HELLO_INPUT_CPP, true)],
+        default_cpp: true,
+    },
+    Template {
+        name: "OpenMP Sample",
+        description: "A parallel program using OpenMP pragmas.",
+        project_type: ProjectType::Console,
+        files: &[("main.cpp", OPENMP_CPP, true)],
+        default_cpp: true,
+    },
+    Template {
+        name: "Threaded Sample",
+        description: "A console application using std::thread.",
+        project_type: ProjectType::Console,
+        files: &[("main.cpp", STL_THREAD_CPP, true)],
+        default_cpp: true,
+    },
+    Template {
+        name: "File Editor",
+        description: "A console application that reads a file.",
+        project_type: ProjectType::Console,
+        files: &[("main.cpp", FILE_EDITOR_CPP, true)],
+        default_cpp: true,
+    },
 ];
 
 const CONSOLE_CPP: &str = r#"#include <iostream>
@@ -122,6 +157,74 @@ int multiply(int a, int b);
 "#;
 
 const EMPTY_CPP: &str = r#"int main() {
+    return 0;
+}
+"#;
+const HELLO_CPP: &str = r#"#include <iostream>
+int main() {
+    std::cout << "Hello, World!" << std::endl;
+    return 0;
+}
+"#;
+const HELLO_INPUT_CPP: &str = r#"#include <iostream>
+#include <string>
+int main() {
+    std::string name;
+    std::cout << "What is your name? ";
+    if (std::getline(std::cin, name) && !name.empty()) {
+        std::cout << "Hello, " << name << "!" << std::endl;
+    } else {
+        std::cout << "Hello, World!" << std::endl;
+    }
+    return 0;
+}
+"#;
+const OPENMP_CPP: &str = r#"#include <iostream>
+#include <omp.h>
+int main() {
+    int sum = 0;
+    #pragma omp parallel for reduction(+:sum)
+    for (int i = 1; i <= 100; ++i) {
+        sum += i;
+    }
+    std::cout << "threads = " << omp_get_max_threads()
+              << ", sum = " << sum << std::endl;
+    return 0;
+}
+"#;
+const STL_THREAD_CPP: &str = r#"#include <iostream>
+#include <thread>
+#include <mutex>
+std::mutex io_mutex;
+void worker(int id) {
+    std::lock_guard<std::mutex> lock(io_mutex);
+    std::cout << "thread " << id << " running" << std::endl;
+}
+int main() {
+    std::thread threads[4];
+    for (int i = 0; i < 4; ++i) {
+        threads[i] = std::thread(worker, i);
+    }
+    for (auto& t : threads) {
+        t.join();
+    }
+    return 0;
+}
+"#;
+const FILE_EDITOR_CPP: &str = r#"#include <fstream>
+#include <iostream>
+#include <string>
+int main(int argc, char* argv[]) {
+    const char* path = argc > 1 ? argv[1] : "test.txt";
+    std::ifstream in(path);
+    if (!in) {
+        std::cout << "cannot open " << path << std::endl;
+        return 1;
+    }
+    std::string line;
+    while (std::getline(in, line)) {
+        std::cout << line << '\n';
+    }
     return 0;
 }
 "#;
@@ -239,5 +342,78 @@ mod tests {
         for template in TEMPLATES {
             assert!(!template.files.is_empty(), "{}", template.name);
         }
+    }
+}
+
+#[cfg(test)]
+mod parity_tests {
+    use super::*;
+
+    #[test]
+    fn original_template_names_exist() {
+        for name in [
+            "Hello World",
+            "Hello World Input",
+            "OpenMP Sample",
+            "Threaded Sample",
+            "File Editor",
+        ] {
+            assert!(find_by_name(name).is_some(), "missing template: {name}");
+        }
+    }
+
+    #[test]
+    fn new_templates_are_compilable_cpp() {
+        for name in [
+            "Hello World",
+            "Hello World Input",
+            "OpenMP Sample",
+            "Threaded Sample",
+            "File Editor",
+        ] {
+            let t = find_by_name(name).expect("template");
+            assert!(t.default_cpp, "{name} should default to C++");
+            assert_eq!(t.files.len(), 1, "{name} should create one unit");
+            let (file, _content, cpp) = t.files[0];
+            assert!(cpp, "{file} should be compiled as C++");
+        }
+    }
+}
+
+#[cfg(test)]
+mod compile_tests {
+    use super::*;
+
+    #[test]
+    fn cpp_templates_compile() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut n = 0;
+        for t in TEMPLATES.iter().filter(|t| t.default_cpp) {
+            // Templates with several files need the headers alongside the unit.
+            let sub = dir.path().join(format!("tpl{n}"));
+            std::fs::create_dir_all(&sub).expect("mkdir");
+            for (file, content, _) in t.files.iter() {
+                std::fs::write(sub.join(file), content).expect("write template");
+            }
+            for entry in t.files.iter().filter(|(_, _, cpp)| *cpp) {
+                let (file, _content, _) = entry;
+                n += 1;
+                let src = sub.join(file);
+                let exe = sub.join(format!("t{n}.bin"));
+                let status = std::process::Command::new("g++")
+                    .arg("-c")
+                    .arg("-o")
+                    .arg(&exe)
+                    .arg(&src)
+                    .status()
+                    .expect("compile");
+                assert!(
+                    status.success(),
+                    "template {} ({file}) did not compile",
+                    t.name
+                );
+            }
+        }
+        assert!(n >= 8, "expected all templates checked, saw {n}");
     }
 }

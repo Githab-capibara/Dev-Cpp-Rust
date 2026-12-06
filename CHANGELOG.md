@@ -5,6 +5,10 @@
 ## [Unreleased]
 
 ### Added
+- **Шаблоны проекта расширены до паритета с Dev-C++:** Hello World, Hello World Input, OpenMP Sample, Threaded Sample (std::thread + std::mutex), File Editor. Каждый C++-шаблон компилируется системным g++ в интеграционном тесте, так что битый шаблон ломает сборку, а не пользователя.
+- **Меню закрыто до паритета с Dev-C++:** разделы File (Save All, Close, Close All, Reopen с Clear List), Edit (Delete, Select Line, Duplicate/Delete/Move Line, Comment/Uncomment/Toggle Comment, Indent/Unindent, Insert Date), Search (Find/Replace/Find Next/Find Previous/Go to Line) и View (Word Wrap, Whitespace, Project Manager, Output & Debug, Status Bar, Editor Configuration). Новый раздел Execute -> Parameters правит `options.cmd_line_args`, который и так уходит в аргументы запуска.
+- **View-переключатели — настоящие stateful-действия:** пункт несёт булево состояние, пишется в `config.editor` и применяется ко всем открытым редакторам, а не только к тому, что сейчас активен.
+- **Edit-операции над строками — один движок:** comment/uncomment/indent/unindent идут через общий `rewrite_selected_lines`, который перечитывает все затронутые строки со `\n` и переписывает их одной вставкой; выделение, доехавшее до начала следующей строки, её не трогает. 8 интеграционных тестов — дуплейт, удаление, move up/down, comment<->uncomment round-trip, toggle, indent<->unindent round-trip, undo.
 - **Меню Execute закрыто до паритета:** Build → Rebuild All (`F12`,
   как в Dev-C++), Build → Clean и Build → Syntax Check, плюс те же
   три пункта в контекстном меню редактора. Ядро получило режимы

@@ -13,8 +13,10 @@ use std::sync::Arc;
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use serde::{Deserialize, Serialize};
 
+use crate::compiler_options::{self, Step};
 use crate::diagnostics::{self, Diagnostic};
 use crate::makefile;
+use crate::paths;
 use crate::project::Project;
 
 /// What the build pipeline is currently doing.
@@ -374,9 +376,25 @@ fn syntax_check(project: &Project, tx: &Sender<BuildMessage>) -> bool {
         &project.options.compiler_cmd
     };
     let mut cmd = Command::new(compiler);
-    cmd.arg("-fsyntax-only")
-        .arg("-Wall")
-        .current_dir(&dir)
+    cmd.arg("-fsyntax-only");
+    for flag in compiler_options::switches_for(
+        if is_cpp { Step::Cpp } else { Step::C },
+        &project.options.compiler_options,
+    ) {
+        if flag != "-fsyntax-only" {
+            cmd.arg(flag);
+        }
+    }
+    for inc in project
+        .options
+        .includes
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        cmd.arg(format!("-I{}", paths::expand_file(&dir, inc).display()));
+    }
+    cmd.current_dir(&dir)
         .arg(&unit.file_name)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

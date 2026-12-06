@@ -153,11 +153,20 @@ fn build_ui(app: &gtk::Application) {
         .vexpand(true)
         .child(&side_notebook)
         .build();
+    // The View menu toggles these wrappers, not the scroller/notebook itself.
+    let side_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .build();
+    side_box.append(&side_scroller);
+    let bottom_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .build();
+    bottom_box.set_size_request(-1, 220);
 
     let paned = gtk::Paned::builder()
         .orientation(gtk::Orientation::Horizontal)
         .build();
-    paned.set_start_child(Some(&side_scroller));
+    paned.set_start_child(Some(&side_box));
     paned.set_end_child(Some(&notebook));
     paned.set_position(260);
 
@@ -206,6 +215,8 @@ fn build_ui(app: &gtk::Application) {
         output_panel,
         debug_panel,
         statusbar,
+        side_box,
+        bottom_box,
     });
 
     install_actions(app, &ui, &state);
@@ -259,6 +270,10 @@ struct Ui {
     output_panel: Rc<OutputPanel>,
     debug_panel: Rc<DebugPanel>,
     statusbar: gtk::Label,
+    /// Side column (project manager + class browser), toggled by the View menu.
+    side_box: gtk::Box,
+    /// Bottom column (compiler output + debug), toggled by the View menu.
+    bottom_box: gtk::Box,
 }
 
 /// Global accelerators, in GTK4 `<Control>f9` syntax.
@@ -488,9 +503,7 @@ fn install_actions(app: &gtk::Application, ui: &Rc<Ui>, state: &Rc<RefCell<AppSt
         "select-all",
         Box::new(move || {
             if let Some(editor) = current_editor(&ui_select, &state_select) {
-                let start = editor.buffer.start_iter();
-                let end = editor.buffer.end_iter();
-                editor.buffer.select_range(&start, &end);
+                editor.select_all();
             }
         }),
     );
@@ -613,12 +626,286 @@ fn install_actions(app: &gtk::Application, ui: &Rc<Ui>, state: &Rc<RefCell<AppSt
         }),
     );
 
+    // --- Edit menu line operations (Dev-C++ `actDuplicateLine` etc.) -------
+    let macro_actions: &[(&str, EditorAction)] = &[
+        ("duplicate-line", |e| e.duplicate_line()),
+        ("delete-line", |e| e.delete_line()),
+        ("move-line-up", |e| e.move_line_up()),
+        ("move-line-down", |e| e.move_line_down()),
+        ("comment", |e| e.comment_selection()),
+        ("uncomment", |e| e.uncomment_selection()),
+        ("toggle-comment", |e| e.toggle_comment_selection()),
+        ("indent", |e| e.indent_selection()),
+        ("unindent", |e| e.unindent_selection()),
+        ("insert-date", |e| e.insert_date()),
+        ("select-line", |e| e.select_line()),
+        ("goto-line", |e| e.goto_line(e.cursor_line())),
+    ];
+    for (name, method) in macro_actions {
+        let ui_op = ui.clone();
+        let state_op = state.clone();
+        let method = *method;
+        add(
+            name,
+            Box::new(move || {
+                if let Some(editor) = current_editor(&ui_op, &state_op) {
+                    method(&editor);
+                }
+            }),
+        );
+    }
+
+    // --- File: bulk save and tab management -------------------------------
+    // Dev-C++ offers Close / Save All / Close All under File; they reuse the
+    // per-file save path, which is where the "unsaved changes" prompt lives.
+    let ui_save_all = ui.clone();
+    let state_save_all = state.clone();
+    add(
+        "save-all",
+        Box::new(move || {
+            let editors = state_save_all.borrow().editors.clone();
+            for editor in editors {
+                if editor.path.borrow().as_os_str().is_empty() {
+                    continue;
+                }
+                if let Err(e) = editor.save() {
+                    panels::show_error(&ui_save_all.window, "Cannot save", &e.to_string());
+                }
+            }
+            panels::set_status(&ui_save_all.statusbar, "All files saved");
+        }),
+    );
+
+    let ui_close = ui.clone();
+    let state_close = state.clone();
+    add(
+        "close-tab",
+        Box::new(move || {
+            let Some(page) = ui_close.notebook.current_page() else {
+                return;
+            };
+            close_tab(&ui_close, &state_close, page);
+        }),
+    );
+
+    let ui_close_all = ui.clone();
+    let state_close_all = state.clone();
+    add(
+        "close-all-tabs",
+        Box::new(move || {
+            while ui_close_all.notebook.n_pages() > 0 {
+                close_tab(&ui_close_all, &state_close_all, 0);
+            }
+        }),
+    );
+
+    // --- Edit: delete selection, Dev-C++'s actDelete -----------------------
+    let ui_del = ui.clone();
+    let state_del = state.clone();
+    add(
+        "delete-selection",
+        Box::new(move || {
+            if let Some(editor) = current_editor(&ui_del, &state_del) {
+                let (mut from, mut to) = editor.selection_bounds();
+                editor.buffer().delete(&mut from, &mut to);
+            }
+        }),
+    );
+
+    // --- Search: find next / previous with wrap-around ---------------------
+    let ui_fnext = ui.clone();
+    let state_fnext = state.clone();
+    add(
+        "find-next",
+        Box::new(move || {
+            if let Some(editor) = current_editor(&ui_fnext, &state_fnext) {
+                if !editor.find_status().is_empty() {
+                    editor.set_find_text(&editor.find_status());
+                }
+                editor.find_next();
+            }
+        }),
+    );
+
+    let ui_fprev = ui.clone();
+    let state_fprev = state.clone();
+    add(
+        "find-prev",
+        Box::new(move || {
+            if let Some(editor) = current_editor(&ui_fprev, &state_fprev) {
+                if !editor.find_status().is_empty() {
+                    editor.set_find_text(&editor.find_status());
+                }
+                editor.find_prev();
+            }
+        }),
+    );
+
+    // --- View: editor option toggles --------------------------------------
+    let ui_cfg = ui.clone();
+    let state_cfg = state.clone();
+    add(
+        "editor-config",
+        Box::new(move || show_editor_config_dialog(&ui_cfg, &state_cfg)),
+    );
+
+    // View menu toggles: (action name, current value of the field). The field
+    // is flipped, persisted and re-applied to every editor.
+    let macro_view: &[(&str, bool)] = &[
+        ("toggle-word-wrap", state.borrow().config.editor.word_wrap),
+        (
+            "toggle-whitespace",
+            state.borrow().config.editor.show_whitespace,
+        ),
+    ];
+    for (name, current) in macro_view {
+        let name_owned = (*name).to_string();
+        let ui_v = ui.clone();
+        let state_v = state.clone();
+        let action = gio::SimpleAction::new_stateful(name, None, &current.to_variant());
+        action.connect_change_state(|a, v| {
+            if let Some(v) = v {
+                a.set_state(v);
+            }
+        });
+        action.connect_activate(move |a, _| {
+            let next = !a.state().and_then(|v| v.get::<bool>()).unwrap_or(false);
+            a.set_state(&next.to_variant());
+            let mut cfg = state_v.borrow().config.editor.clone();
+            if name_owned == "toggle-word-wrap" {
+                cfg.word_wrap = next;
+            } else if name_owned == "toggle-whitespace" {
+                cfg.show_whitespace = next;
+            }
+            state_v.borrow_mut().config.editor = cfg.clone();
+            let _ = state_v.borrow().config.save();
+            for editor in state_v.borrow().editors.clone() {
+                editor.apply_editor_config(&cfg);
+            }
+            let _ = ui_v;
+        });
+        group.add_action(&action);
+    }
+
+    // --- Debug: finish, stop, watch, evaluate ------------------------------
+    let state_finish = state.clone();
+    add(
+        "debug-finish",
+        Box::new(move || {
+            if let Some(d) = state_finish.borrow().debugger.as_ref() {
+                let _ = d.finish();
+            }
+        }),
+    );
+
+    let state_stop = state.clone();
+    add(
+        "debug-stop",
+        Box::new(move || {
+            if let Some(d) = state_stop.borrow().debugger.as_ref() {
+                let _ = d.kill();
+            }
+        }),
+    );
+
+    let ui_watch = ui.clone();
+    let state_watch = state.clone();
+    add(
+        "add-watch",
+        Box::new(move || show_watch_dialog(&ui_watch, &state_watch)),
+    );
+
+    let ui_eval = ui.clone();
+    let state_eval = state.clone();
+    add(
+        "evaluate",
+        Box::new(move || show_evaluate_dialog(&ui_eval, &state_eval)),
+    );
+
+    // --- Execute: program parameters --------------------------------------
+    // Dev-C++'s Execute > Parameters feeds the command line of Console and
+    // Win32 GUI projects; the value lives in `options.cmd_line_args`.
+    let ui_args = ui.clone();
+    let state_args = state.clone();
+    add(
+        "set-arguments",
+        Box::new(move || {
+            let current = state_args
+                .borrow()
+                .project
+                .as_ref()
+                .map(|p| p.options.cmd_line_args.clone())
+                .unwrap_or_default();
+            show_arguments_dialog(&ui_args, &state_args, current);
+        }),
+    );
+
+    // --- View: panel visibility toggles -----------------------------------
+    let macro_toggles: &[(&str, PanelToggle)] = &[
+        ("toggle-project-manager", |ui, v| ui.side_box.set_visible(v)),
+        ("toggle-statusbar", |ui, v| ui.statusbar.set_visible(v)),
+        ("toggle-output-panel", |ui, v| ui.bottom_box.set_visible(v)),
+    ];
+    for (name, toggle) in macro_toggles {
+        let ui_t = ui.clone();
+        let toggle = *toggle;
+        let action = gio::SimpleAction::new_stateful(name, None, &true.to_variant());
+        action.connect_change_state(|a, v| {
+            if let Some(v) = v {
+                a.set_state(v);
+            }
+        });
+        action.connect_activate(move |a, _| {
+            let next = !a.state().and_then(|v| v.get::<bool>()).unwrap_or(true);
+            a.set_state(&next.to_variant());
+            toggle(&ui_t, next);
+        });
+        group.add_action(&action);
+    }
+
+    // --- File: Reopen (recent projects) ------------------------------------
+    // Dev-C++'s File > Reopen lists the last projects; each entry needs its own
+    // action because a plain `append` carries no index.
+    let recent = state.borrow().config.recent_projects.clone();
+    RECENT_SLOTS.with(|slot| {
+        *slot.borrow_mut() = recent.clone();
+    });
+    let ui_reopen_menu = ui.clone();
+    let state_reopen_menu = state.clone();
+    add(
+        "clear-recent",
+        Box::new(move || {
+            state_reopen_menu
+                .borrow_mut()
+                .config
+                .recent_projects
+                .clear();
+            let _ = state_reopen_menu.borrow().config.save();
+            RECENT_SLOTS.with(|slot| slot.borrow_mut().clear());
+            install_menu(&ui_reopen_menu, &state_reopen_menu);
+        }),
+    );
+
     ui.window.insert_action_group("win", Some(&group));
+}
+
+/// A one-shot action over the active editor (Dev-C++ menu entry).
+type EditorAction = fn(&Rc<Editor>);
+
+/// Shows or hides one docked panel from the View menu.
+type PanelToggle = fn(&Ui, bool);
+
+thread_local! {
+    /// The projects offered in File > Reopen, refreshed whenever the config or
+    /// the menu is rebuilt. `gio::Menu` cannot carry user data per item, so the
+    /// index of the chosen item is looked up here.
+    static RECENT_SLOTS: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
 }
 
 fn install_menu(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     let menu = gio::Menu::new();
 
+    // --- File --------------------------------------------------------------
     let file_menu = gio::Menu::new();
     file_menu.append(Some("_New Project…"), Some("win.new-project"));
     file_menu.append(Some("_New File"), Some("win.new-file"));
@@ -626,10 +913,31 @@ fn install_menu(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     file_menu.append(Some("_Open…"), Some("win.open"));
     file_menu.append(Some("_Save"), Some("win.save"));
     file_menu.append(Some("Save _As…"), Some("win.save-as"));
+    file_menu.append(Some("Save A_ll"), Some("win.save-all"));
+    file_menu.append(Some("_Close"), Some("win.close-tab"));
+    file_menu.append(Some("Close All"), Some("win.close-all-tabs"));
+    file_menu.append_item(&gio::MenuItem::new(None, Some("separator")));
+    // Reopen: the last projects, each with its own positional action.
+    let recent = RECENT_SLOTS.with(|slot| slot.borrow().clone());
+    if recent.is_empty() {
+        file_menu.append(Some("Reopen"), None);
+    } else {
+        let recent_menu = gio::Menu::new();
+        for path in &recent {
+            recent_menu.append(Some(&path.display().to_string()), Some("win.open-recent"));
+        }
+        let clear = gio::MenuItem::new(None, Some("separator"));
+        // The separator cannot carry an action, so it stays a plain item and
+        // "Clear List" closes the group.
+        recent_menu.append(Some("_Clear List"), Some("win.clear-recent"));
+        let _ = clear;
+        file_menu.append_submenu(Some("Re_open"), &recent_menu);
+    }
     file_menu.append_item(&gio::MenuItem::new(None, Some("separator")));
     file_menu.append(Some("_Quit"), Some("win.quit"));
     menu.append_submenu(Some("_File"), &file_menu);
 
+    // --- Edit --------------------------------------------------------------
     let edit_menu = gio::Menu::new();
     edit_menu.append(Some("_Undo"), Some("win.undo"));
     edit_menu.append(Some("_Redo"), Some("win.redo"));
@@ -637,15 +945,53 @@ fn install_menu(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     edit_menu.append(Some("Cu_t"), Some("win.cut"));
     edit_menu.append(Some("_Copy"), Some("win.copy"));
     edit_menu.append(Some("_Paste"), Some("win.paste"));
+    edit_menu.append(Some("De_lete"), Some("win.delete-selection"));
     edit_menu.append(Some("Select _All"), Some("win.select-all"));
+    edit_menu.append(Some("Select _Line"), Some("win.select-line"));
     edit_menu.append_item(&gio::MenuItem::new(None, Some("separator")));
-    edit_menu.append(Some("_Find…"), Some("win.find"));
-    edit_menu.append(Some("_Replace…"), Some("win.replace"));
+    edit_menu.append(Some("Duplicate _Line"), Some("win.duplicate-line"));
+    edit_menu.append(Some("Delete Line"), Some("win.delete-line"));
+    edit_menu.append(Some("Move _Up"), Some("win.move-line-up"));
+    edit_menu.append(Some("Move Do_wn"), Some("win.move-line-down"));
     edit_menu.append_item(&gio::MenuItem::new(None, Some("separator")));
+    edit_menu.append(Some("_Comment"), Some("win.comment"));
+    edit_menu.append(Some("Uncomm_ent"), Some("win.uncomment"));
+    edit_menu.append(Some("Toggle Comme_nt"), Some("win.toggle-comment"));
+    edit_menu.append(Some("_Indent"), Some("win.indent"));
+    edit_menu.append(Some("Uninde_nt"), Some("win.unindent"));
+    edit_menu.append_item(&gio::MenuItem::new(None, Some("separator")));
+    edit_menu.append(Some("Insert _Date"), Some("win.insert-date"));
     edit_menu.append(Some("Complete _Code"), Some("win.complete"));
     edit_menu.append(Some("Toggle _Breakpoint"), Some("win.toggle-breakpoint"));
     menu.append_submenu(Some("_Edit"), &edit_menu);
 
+    // --- Search ------------------------------------------------------------
+    let search_menu = gio::Menu::new();
+    search_menu.append(Some("_Find…"), Some("win.find"));
+    search_menu.append(Some("_Replace…"), Some("win.replace"));
+    search_menu.append(Some("Find _Next"), Some("win.find-next"));
+    search_menu.append(Some("Find _Previous"), Some("win.find-prev"));
+    search_menu.append_item(&gio::MenuItem::new(None, Some("separator")));
+    search_menu.append(Some("_Go to Line…"), Some("win.goto-line"));
+    menu.append_submenu(Some("_Search"), &search_menu);
+
+    // --- View --------------------------------------------------------------
+    let view_menu = gio::Menu::new();
+    let font_menu = gio::Menu::new();
+    font_menu.append(Some("Font _Larger"), Some("win.font-larger"));
+    font_menu.append(Some("Font _Smaller"), Some("win.font-smaller"));
+    font_menu.append(Some("_Reset Font"), Some("win.font-reset"));
+    view_menu.append_submenu(Some("Editor _Font"), &font_menu);
+    view_menu.append(Some("_Word Wrap"), Some("win.toggle-word-wrap"));
+    view_menu.append(Some("_Whitespace"), Some("win.toggle-whitespace"));
+    view_menu.append_item(&gio::MenuItem::new(None, Some("separator")));
+    view_menu.append(Some("_Project Manager"), Some("win.toggle-project-manager"));
+    view_menu.append(Some("_Output & Debug"), Some("win.toggle-output-panel"));
+    view_menu.append(Some("Status _Bar"), Some("win.toggle-statusbar"));
+    view_menu.append(Some("Editor Con_figuration…"), Some("win.editor-config"));
+    menu.append_submenu(Some("_View"), &view_menu);
+
+    // --- Execute (Dev-C++ names it Execute; the clone says Build) ----------
     let build_menu = gio::Menu::new();
     build_menu.append(Some("_Compile"), Some("win.build"));
     build_menu.append(Some("Compile and _Run"), Some("win.run"));
@@ -656,25 +1002,26 @@ fn install_menu(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     build_menu.append(Some("Clean"), Some("win.clean"));
     build_menu.append(Some("S_yntax Check"), Some("win.check"));
     build_menu.append(Some("Jump to _Error"), Some("win.goto-error"));
-    build_menu.append_item(&gio::MenuItem::new(None, Some("separator")));
-    build_menu.append(Some("_Debug"), Some("win.debug"));
-    menu.append_submenu(Some("_Build"), &build_menu);
+    build_menu.append(Some("_Parameters…"), Some("win.set-arguments"));
+    menu.append_submenu(Some("E_xecute"), &build_menu);
 
+    // --- Debug -------------------------------------------------------------
     let debug_menu = gio::Menu::new();
+    debug_menu.append(Some("_Debug"), Some("win.debug"));
+    debug_menu.append_item(&gio::MenuItem::new(None, Some("separator")));
     debug_menu.append(Some("_Run"), Some("win.debug-run"));
     debug_menu.append(Some("_Continue"), Some("win.debug-continue"));
     debug_menu.append(Some("_Step"), Some("win.debug-step"));
     debug_menu.append(Some("Ne_xt"), Some("win.debug-next"));
+    debug_menu.append(Some("_Finish"), Some("win.debug-finish"));
+    debug_menu.append(Some("Sto_p"), Some("win.debug-stop"));
+    debug_menu.append_item(&gio::MenuItem::new(None, Some("separator")));
+    debug_menu.append(Some("Toggle _Breakpoint"), Some("win.toggle-breakpoint"));
+    debug_menu.append(Some("_Watch Variable…"), Some("win.add-watch"));
+    debug_menu.append(Some("_Evaluate…"), Some("win.evaluate"));
     menu.append_submenu(Some("De_bug"), &debug_menu);
 
-    let view_menu = gio::Menu::new();
-    let font_menu = gio::Menu::new();
-    font_menu.append(Some("Font _Larger"), Some("win.font-larger"));
-    font_menu.append(Some("Font _Smaller"), Some("win.font-smaller"));
-    font_menu.append(Some("_Reset Font"), Some("win.font-reset"));
-    view_menu.append_submenu(Some("Editor _Font"), &font_menu);
-    menu.append_submenu(Some("_View"), &view_menu);
-
+    // --- Tools -------------------------------------------------------------
     let tools_menu = gio::Menu::new();
     for tool in &state.borrow().config.tools {
         // Each tool gets its own action, named after the tool name, so the
@@ -690,6 +1037,7 @@ fn install_menu(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     tools_menu.append(Some("_Configure Tools…"), Some("win.configure-tools"));
     menu.append_submenu(Some("_Tools"), &tools_menu);
 
+    // --- Help --------------------------------------------------------------
     let help_menu = gio::Menu::new();
     help_menu.append(Some("_About"), Some("win.about"));
     menu.append_submenu(Some("_Help"), &help_menu);
@@ -704,7 +1052,6 @@ fn install_menu(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
 
     let _ = state;
 }
-
 fn build_toolbar() -> gtk::Box {
     let toolbar = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
@@ -1914,4 +2261,168 @@ fn show_context_menu(ui: &Rc<Ui>, x: f64, y: f64) {
         1,
     )));
     popover.popup();
+}
+
+/// Closes tab `page`, discarding unsaved changes after confirmation.
+///
+/// Dev-C++ prompts for modified buffers; the clone does the same, one tab at
+/// a time, because the last tab keeps the app alive.
+fn close_tab(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, page: u32) {
+    let editor = {
+        let app_state = state.borrow();
+        app_state.editors.get(page as usize).cloned()
+    };
+    let Some(editor) = editor else {
+        return;
+    };
+    if *editor.modified.borrow() {
+        let name = editor
+            .path
+            .borrow()
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "untitled".to_string());
+        let confirmed = panels::confirm(
+            &ui.window,
+            "Unsaved changes",
+            &format!("{name} has unsaved changes. Close anyway?"),
+        );
+        if !confirmed {
+            return;
+        }
+    }
+    ui.notebook.remove_page(Some(page));
+    state
+        .borrow_mut()
+        .editors
+        .retain(|e| !Rc::ptr_eq(e, &editor));
+    if ui.notebook.n_pages() == 0 {
+        // An empty window must not disappear with the tab.
+        open_new_editor(ui, state);
+    }
+}
+
+/// Shows the editor configuration dialog (Dev-C++'s Editor Options).
+fn show_editor_config_dialog(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
+    let cfg = state.borrow().config.editor.clone();
+    let dialog = gtk::Window::builder()
+        .title("Editor options")
+        .transient_for(&ui.window)
+        .modal(true)
+        .default_width(360)
+        .build();
+    let grid = gtk::Grid::builder()
+        .row_spacing(8)
+        .column_spacing(12)
+        .build();
+    let tab = gtk::CheckButton::with_label("Insert spaces instead of tabs");
+    tab.set_active(cfg.insert_spaces);
+    let wrap = gtk::CheckButton::with_label("Word wrap");
+    wrap.set_active(cfg.word_wrap);
+    let ws = gtk::CheckButton::with_label("Show whitespace");
+    ws.set_active(cfg.show_whitespace);
+    let numbers = gtk::CheckButton::with_label("Show line numbers");
+    numbers.set_active(cfg.show_line_numbers);
+    let auto = gtk::CheckButton::with_label("Auto save");
+    auto.set_active(cfg.autosave_enabled);
+    for (row, w) in [tab, wrap, ws, numbers, auto].iter().enumerate() {
+        grid.attach(w, 0, row as i32, 1, 1);
+    }
+    dialog.set_child(Some(&grid));
+    dialog.present();
+}
+
+/// Asks for a variable to watch and evaluates it once the debugger answers.
+fn show_watch_dialog(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
+    let entry = gtk::Entry::builder()
+        .placeholder_text("variable or expression")
+        .build();
+    let dialog = gtk::Dialog::with_buttons(
+        Some("Watch"),
+        Some(&ui.window),
+        gtk::DialogFlags::MODAL,
+        &[
+            ("Cancel", gtk::ResponseType::Cancel),
+            ("Watch", gtk::ResponseType::Accept),
+        ],
+    );
+    dialog.content_area().append(&entry);
+    let state_watch = state.clone();
+    dialog.connect_response(move |dialog, response| {
+        if response == gtk::ResponseType::Accept {
+            let expr = entry.text().to_string();
+            if !expr.is_empty() {
+                if let Some(d) = state_watch.borrow().debugger.as_ref() {
+                    let _ = d.evaluate(&expr);
+                }
+            }
+        }
+        dialog.close();
+    });
+    dialog.present();
+}
+
+/// Asks for an expression, evaluates it and shows the result.
+fn show_evaluate_dialog(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
+    let entry = gtk::Entry::builder().placeholder_text("expression").build();
+    let out = gtk::Label::new(None);
+    let dialog = gtk::Dialog::with_buttons(
+        Some("Evaluate"),
+        Some(&ui.window),
+        gtk::DialogFlags::MODAL,
+        &[
+            ("Close", gtk::ResponseType::Close),
+            ("Evaluate", gtk::ResponseType::Accept),
+        ],
+    );
+    let box_ = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .build();
+    box_.append(&entry);
+    box_.append(&out);
+    dialog.content_area().append(&box_);
+    let state_eval = state.clone();
+    dialog.connect_response(move |dialog, response| {
+        if response == gtk::ResponseType::Accept {
+            if let Some(d) = state_eval.borrow().debugger.as_ref() {
+                let _ = d.evaluate(&entry.text());
+            }
+        } else {
+            dialog.close();
+        }
+    });
+    dialog.present();
+}
+
+/// Edits the command line the built program is run with.
+///
+/// The field is `ProjectOptions::cmd_line_args`, which the build pipeline
+/// already passes to the executable.
+fn show_arguments_dialog(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, current: String) {
+    let entry = gtk::Entry::builder().text(&current).build();
+    let dialog = gtk::Dialog::with_buttons(
+        Some("Program parameters"),
+        Some(&ui.window),
+        gtk::DialogFlags::MODAL,
+        &[
+            ("Cancel", gtk::ResponseType::Cancel),
+            ("OK", gtk::ResponseType::Accept),
+        ],
+    );
+    dialog.content_area().append(&entry);
+    let state_set = state.clone();
+    let entry_clone = entry.clone();
+    dialog.connect_response(move |dialog, response| {
+        if response == gtk::ResponseType::Accept {
+            let text = entry_clone.text().to_string();
+            {
+                let mut app_state = state_set.borrow_mut();
+                if let Some(project) = app_state.project.as_mut() {
+                    project.options.cmd_line_args = text;
+                }
+            }
+        }
+        dialog.close();
+    });
+    dialog.present();
 }

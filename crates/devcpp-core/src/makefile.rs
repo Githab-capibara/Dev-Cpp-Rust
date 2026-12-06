@@ -10,120 +10,15 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+use crate::compiler_options;
 use crate::paths;
 use crate::project::{Project, ProjectType};
 
-/// Compiler switches the original Dev-C++ exposes as checkboxes. Stored as
-/// index => enabled flag, exactly like `Project/CompilerSettings`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CompilerSwitch {
-    /// Index in the settings vector (stable across versions).
-    pub index: usize,
-    /// GNU make / GCC switch.
-    pub flag: &'static str,
-    /// Human readable label shown in the "Project Options" dialog.
-    pub label: &'static str,
-    /// Applies to C compilation.
-    pub is_c: bool,
-    /// Applies to C++ compilation.
-    pub is_cpp: bool,
-}
-
-/// The default switch table, modelled on Dev-C++'s compiler options page.
-pub const DEFAULT_SWITCHES: &[CompilerSwitch] = &[
-    CompilerSwitch {
-        index: 0,
-        flag: "-Wall",
-        label: "Wall",
-        is_c: true,
-        is_cpp: true,
-    },
-    CompilerSwitch {
-        index: 1,
-        flag: "-Wextra",
-        label: "Extra",
-        is_c: true,
-        is_cpp: true,
-    },
-    CompilerSwitch {
-        index: 2,
-        flag: "-O2",
-        label: "Optimize Level 2",
-        is_c: true,
-        is_cpp: true,
-    },
-    CompilerSwitch {
-        index: 3,
-        flag: "-g",
-        label: "Generate Debug Info",
-        is_c: true,
-        is_cpp: true,
-    },
-    CompilerSwitch {
-        index: 4,
-        flag: "-std=c++17",
-        label: "C++17",
-        is_c: false,
-        is_cpp: true,
-    },
-    CompilerSwitch {
-        index: 5,
-        flag: "-std=c++20",
-        label: "C++20",
-        is_c: false,
-        is_cpp: true,
-    },
-    CompilerSwitch {
-        index: 6,
-        flag: "-fPIC",
-        label: "Position Independent Code",
-        is_c: true,
-        is_cpp: true,
-    },
-    CompilerSwitch {
-        index: 7,
-        flag: "-pedantic",
-        label: "Pedantic",
-        is_c: true,
-        is_cpp: true,
-    },
-    CompilerSwitch {
-        index: 8,
-        flag: "-Wshadow",
-        label: "Shadow",
-        is_c: true,
-        is_cpp: true,
-    },
-    CompilerSwitch {
-        index: 9,
-        flag: "-Wconversion",
-        label: "Conversion",
-        is_c: true,
-        is_cpp: true,
-    },
-];
-
-/// Builds the `CFLAGS`/`CXXFLAGS` strings from the project's option vector.
-#[must_use]
-pub fn compile_flags(project: &Project, cpp: bool) -> String {
-    let mut flags = String::new();
-    for sw in DEFAULT_SWITCHES {
-        let applies = if cpp { sw.is_cpp } else { sw.is_c };
-        if !applies {
-            continue;
-        }
-        let enabled = project
-            .options
-            .compiler_options
-            .get(sw.index)
-            .is_some_and(|&v| v != 0);
-        if enabled {
-            let _ = write!(flags, " {}", sw.flag);
-        }
-    }
-    flags
-}
-
+/// Compiler flag strings for one toolchain step.
+///
+/// The values come from the project's `compiler_options` vector, decoded
+/// through [`crate::compiler_options`] — the analogue of Dev-C++'s
+/// `TdevCompilerSet.GetOptionValue` walking `fOptions`.
 /// Result of generating a Makefile.
 #[derive(Debug, Clone)]
 pub struct GeneratedMakefile {
@@ -191,12 +86,17 @@ pub fn generate(project: &Project) -> Result<GeneratedMakefile, MakefileError> {
         project.options.linker_cmd.as_str()
     };
 
+    let values = &project.options.compiler_options;
+    let link_flags = compiler_options::switches_for(compiler_options::Step::Link, values);
+
     let _ = writeln!(out, "{} = {}", cc_var, project.options.compiler_cmd);
     let _ = writeln!(out, "{} = {}", cxx_var, project.options.cpp_compiler_cmd);
     let _ = writeln!(out, "WINDRES = windres");
     let _ = writeln!(out, "RM = rm -f");
-    let _ = writeln!(out, "CFLAGS ={}", compile_flags(project, false));
-    let _ = writeln!(out, "CXXFLAGS ={}", compile_flags(project, true));
+    let c_flags = compiler_options::switches_for(compiler_options::Step::C, values);
+    let cxx_flags = compiler_options::switches_for(compiler_options::Step::Cpp, values);
+    let _ = writeln!(out, "CFLAGS ={}", join_flags(&c_flags));
+    let _ = writeln!(out, "CXXFLAGS ={}", join_flags(&cxx_flags));
 
     let include_dirs: Vec<String> = project
         .options
@@ -223,6 +123,7 @@ pub fn generate(project: &Project) -> Result<GeneratedMakefile, MakefileError> {
     } else {
         out.push_str("LIBS =\n");
     }
+    let _ = writeln!(out, "LDFLAGS ={}", join_flags(&link_flags));
 
     let extra_objs: Vec<String> = project
         .options
@@ -254,13 +155,13 @@ pub fn generate(project: &Project) -> Result<GeneratedMakefile, MakefileError> {
         ProjectType::DynamicLibrary => {
             let _ = writeln!(
                 out,
-                "$(BIN): $(OBJ)\n\t$(RM) $@\n\t{linker} -shared $(LINKOBJ) -o $@ $(LIBS)"
+                "$(BIN): $(OBJ)\n\t$(RM) $@\n\t{linker} -shared $(LINKOBJ) $(LDFLAGS) -o $@ $(LIBS)"
             );
         }
         _ => {
             let _ = writeln!(
                 out,
-                "$(BIN): $(OBJ)\n\t{linker} $(LINKOBJ) $(OBJECTS) -o $@ $(LIBS)"
+                "$(BIN): $(OBJ)\n\t{linker} $(LINKOBJ) $(OBJECTS) $(LDFLAGS) -o $@ $(LIBS)"
             );
         }
     }
@@ -336,6 +237,15 @@ pub enum MakefileError {
 fn is_source(file_name: &str) -> bool {
     let ext = paths::ext_of(Path::new(file_name));
     matches!(ext.as_str(), ".c" | ".cpp" | ".cc" | ".cxx" | ".c++")
+}
+
+/// Renders a flag list for a `VAR = ...` line, leading space included.
+fn join_flags(flags: &[String]) -> String {
+    if flags.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", flags.join(" "))
+    }
 }
 
 fn object_path(project: &Project, dir: &Path, rel: &Path) -> PathBuf {
@@ -420,9 +330,12 @@ mod tests {
     #[test]
     fn flags_follow_option_vector() {
         let mut project = project_with(vec![unit("main.c", Some(false))]);
-        project.options.compiler_options = vec![0, 0, 1, 0, 0, 0, 0, 0, 0, 0];
+        // Index 7 is `-O` with choice index 3 == "High" (`-O3`).
+        let mut opts = vec![0u32; crate::compiler_options::OPTION_COUNT];
+        opts[6] = 3;
+        project.options.compiler_options = opts;
         let mf = generate(&project).expect("makefile");
-        assert!(mf.content.contains("CFLAGS = -O2"));
+        assert!(mf.content.contains("CFLAGS = -O3"));
     }
 
     #[test]

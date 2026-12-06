@@ -406,7 +406,7 @@ pub fn show_error(parent: &gtk::ApplicationWindow, title: &str, message: &str) {
     dialog.show();
 }
 
-/// Shows a GTK information dialog.
+/// Shows an information dialog.
 pub fn show_info(parent: &gtk::ApplicationWindow, title: &str, message: &str) {
     let dialog = gtk::MessageDialog::builder()
         .transient_for(parent)
@@ -418,6 +418,47 @@ pub fn show_info(parent: &gtk::ApplicationWindow, title: &str, message: &str) {
     dialog.set_text(Some(message));
     dialog.connect_response(|dialog, _| dialog.close());
     dialog.show();
+}
+
+/// Asks a yes/no question and returns the answer synchronously.
+///
+/// GTK4 has no synchronous dialog API, so a nested main loop drives the dialog
+/// until it answers. This mirrors the original's `MessageDlg(mrYes,...)`.
+#[must_use]
+pub fn confirm(parent: &gtk::ApplicationWindow, title: &str, message: &str) -> bool {
+    let dialog = gtk::MessageDialog::builder()
+        .transient_for(parent)
+        .modal(true)
+        .message_type(gtk::MessageType::Question)
+        .buttons(gtk::ButtonsType::None)
+        .title(title)
+        .text(message)
+        .build();
+    dialog.add_button("Discard changes", gtk::ResponseType::Yes);
+    dialog.add_button("Cancel", gtk::ResponseType::Cancel);
+    dialog.set_default_response(gtk::ResponseType::Cancel);
+
+    let loop_ = glib::MainLoop::new(None, false);
+    let answer = std::rc::Rc::new(std::cell::Cell::new(false));
+    let answer_clone = answer.clone();
+    let loop_clone = loop_.clone();
+    dialog.connect_response(move |dialog, response| {
+        answer_clone.set(response == gtk::ResponseType::Yes);
+        dialog.close();
+        loop_clone.quit();
+    });
+    // A close request that never produces "response" would hang the loop, so
+    // the same answer is used and the loop is quit from there too.
+    let answer_close = answer.clone();
+    let loop_close = loop_.clone();
+    dialog.connect_close_request(move |_| {
+        answer_close.set(false);
+        loop_close.quit();
+        glib::Propagation::Proceed
+    });
+    dialog.present();
+    loop_.run();
+    answer.get()
 }
 
 /// The path of the file stored in a tree row.

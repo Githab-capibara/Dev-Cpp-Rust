@@ -265,6 +265,296 @@ impl Editor {
         self.view.scroll_to_iter(&mut iter, 0.25, false, 0.0, 0.0);
     }
 
+    // --- Dev-C++ Edit menu line operations --------------------------------
+    //
+    // The original exposes them as `actDuplicateLine`, `actDeleteLine`,
+    // `actMoveSelUp`, `actMoveSelDown`, `actComment`, `actUncomment`,
+    // `actToggleComment`, `actIndent`, `actUnindent`, `actCollapse` and
+    // `actUnCollapse`. Every one of them records an undo snapshot first, so
+    // Ctrl+Z restores the previous text.
+
+    /// The line the cursor is on, as a `TextIter` at its start.
+    fn line_start_iter(&self) -> gtk::TextIter {
+        let cursor = self.buffer.iter_at_mark(&self.buffer.get_insert());
+        self.buffer
+            .iter_at_line(cursor.line())
+            .unwrap_or_else(|| self.buffer.start_iter())
+    }
+
+    /// An iter past the newline ending the cursor's line (end of buffer if
+    /// this is the last line).
+    fn line_end_iter(&self) -> gtk::TextIter {
+        let mut iter = self.line_start_iter();
+        if !iter.ends_line() {
+            iter.forward_to_line_end();
+        }
+        // Keep the newline: `forward_line` on a non-final line lands at the
+        // start of the *next* line.
+        if iter.line() + 1 == self.buffer.line_count() {
+            self.buffer.end_iter()
+        } else {
+            let mut after = iter;
+            after.forward_chars(1);
+            after
+        }
+    }
+
+    /// The text of the cursor's line, excluding its newline.
+    fn current_line_text(&self) -> String {
+        let start = self.line_start_iter();
+        let end = self.line_end_iter();
+        self.buffer
+            .text(&start, &end, false)
+            .trim_end_matches(['\n', '\r'])
+            .to_string()
+    }
+
+    /// The selection bounds, normalised, or a collapsed selection at the
+    /// cursor when nothing is selected.
+    #[must_use]
+    pub fn selection_bounds(&self) -> (gtk::TextIter, gtk::TextIter) {
+        let insert = self.buffer.iter_at_mark(&self.buffer.get_insert());
+        let bound = self.buffer.iter_at_mark(&self.buffer.selection_bound());
+        if insert.offset() <= bound.offset() {
+            (insert, bound)
+        } else {
+            (bound, insert)
+        }
+    }
+
+    /// Duplicates the line the cursor is on (`actDuplicateLine`).
+    pub fn duplicate_line(&self) {
+        self.snapshot_undo();
+        let line = self.current_line_text();
+        let start = self.line_start_iter();
+        let mut end = self.line_end_iter();
+        let text = if line.is_empty() {
+            "\n".to_string()
+        } else {
+            format!("{line}\n")
+        };
+        self.buffer.insert(&mut end, &text);
+        // Leave the cursor where it was, so repeated duplication appends.
+        self.buffer.place_cursor(&start);
+    }
+
+    /// Deletes the line the cursor is on (`actDeleteLine`).
+    pub fn delete_line(&self) {
+        self.snapshot_undo();
+        let mut start = self.line_start_iter();
+        let mut end = self.line_end_iter();
+        if start == end {
+            return;
+        }
+        self.buffer.delete(&mut start, &mut end);
+    }
+
+    /// Swaps the cursor's line with the line above (`actMoveSelUp`).
+    pub fn move_line_up(&self) {
+        self.move_lines(-1);
+    }
+
+    /// Swaps the cursor's line with the line below (`actMoveSelDown`).
+    pub fn move_line_down(&self) {
+        self.move_lines(1);
+    }
+
+    /// Moves the cursor's line by `delta` lines (already clamped in range).
+    fn move_lines(&self, delta: i32) {
+        let cursor = self.buffer.iter_at_mark(&self.buffer.get_insert());
+        let target = cursor.line() + delta;
+        if target < 0 || target + 1 >= self.buffer.line_count() {
+            return;
+        }
+        self.snapshot_undo();
+        let line = self.current_line_text();
+        let mut start = self.line_start_iter();
+        let mut end = self.line_end_iter();
+        self.buffer.delete(&mut start, &mut end);
+        // After the delete, iterators on the moved line are invalid; recompute.
+        let target_iter = self
+            .buffer
+            .iter_at_line(target)
+            .expect("target line exists");
+        let mut insert_at = target_iter;
+        self.buffer.insert(&mut insert_at, &format!("{line}\n"));
+        self.buffer.place_cursor(&start);
+    }
+
+    /// Rewrites every line in the selection through `transform`.
+    ///
+    /// The newline structure is preserved exactly: a line that carried a
+    /// newline keeps one, the final line without one is also kept without one.
+    /// All three of comment/uncomment/indent/unindent are this one function
+    /// with a different transform (Dev-C++ implements each one separately,
+    /// but they all edit "the selected lines").
+    fn rewrite_selected_lines(&self, transform: &dyn Fn(&str) -> String) {
+        let (start, end) = self.selection_bounds();
+        let first_line = start.line();
+        let mut last_line = end.line();
+        if end.starts_line() && first_line < last_line {
+            // A selection ending at a line start must not touch that line.
+            last_line -= 1;
+        }
+        if last_line < first_line {
+            return;
+        }
+        // Read every line in full, including its trailing newline.
+        let whole: Vec<String> = (first_line..=last_line)
+            .map(|n| {
+                let s = self.buffer.iter_at_line(n).expect("line");
+                let mut e = s;
+                if !e.ends_line() {
+                    e.forward_to_line_end();
+                }
+                let mut with_nl = e;
+                // The last buffer line has no newline of its own.
+                if n + 1 < self.buffer.line_count() {
+                    with_nl.forward_chars(1);
+                }
+                self.buffer.text(&s, &with_nl, false).to_string()
+            })
+            .collect();
+        // Delete the range as one span and replace it with the rewrite.
+        let mut from = self.buffer.iter_at_line(first_line).expect("line");
+        let mut to = self.buffer.iter_at_line(last_line).expect("line");
+        if !to.ends_line() {
+            to.forward_to_line_end();
+        }
+        if last_line + 1 < self.buffer.line_count() {
+            let mut after = to;
+            after.forward_chars(1);
+            to = after;
+        } else {
+            to = self.buffer.end_iter();
+        }
+        self.snapshot_undo();
+        self.buffer.delete(&mut from, &mut to);
+        let mut cursor = self.buffer.iter_at_line(first_line).expect("line");
+        let rewrite: String = whole.iter().map(|l| transform(l)).collect();
+        self.buffer.insert(&mut cursor, &rewrite);
+    }
+
+    /// Comments out the selection with `//` (`actComment`).
+    pub fn comment_selection(&self) {
+        let wrap = |line: &str| -> String {
+            let (body, nl) = split_newline(line);
+            // Keep the indentation outside the comment marker.
+            let indent: String = body.chars().take_while(|c| *c == ' ').collect();
+            let inner = body.trim_start();
+            if inner.is_empty() {
+                return format!("{body}{nl}");
+            }
+            format!("{indent}// {inner}{nl}")
+        };
+        self.rewrite_selected_lines(&wrap);
+    }
+
+    /// Removes a `//` marker from each selected line (`actUncomment`).
+    pub fn uncomment_selection(&self) {
+        let wrap = |line: &str| -> String {
+            let (body, nl) = split_newline(line);
+            let indent: String = body.chars().take_while(|c| *c == ' ').collect();
+            let inner = body.trim_start();
+            let rest = inner
+                .strip_prefix("//")
+                .unwrap_or(inner)
+                .strip_prefix(' ')
+                .unwrap_or(inner);
+            if rest.is_empty() {
+                return format!("{body}{nl}");
+            }
+            format!("{indent}{rest}{nl}")
+        };
+        self.rewrite_selected_lines(&wrap);
+    }
+
+    /// Comments or uncomments, depending on the first selected line
+    /// (`actToggleComment`).
+    pub fn toggle_comment_selection(&self) {
+        let (start, _) = self.selection_bounds();
+        let s = self.buffer.iter_at_line(start.line()).expect("line");
+        let mut e = s;
+        if !e.ends_line() {
+            e.forward_to_line_end();
+        }
+        let text = self.buffer.text(&s, &e, false).to_string();
+        if text.trim_start().starts_with("//") {
+            self.uncomment_selection();
+        } else {
+            self.comment_selection();
+        }
+    }
+
+    /// Indents the selection by one tab width (`actIndent`).
+    pub fn indent_selection(&self) {
+        let width = self.tab_width() as usize;
+        let pad = " ".repeat(width);
+        let wrap = move |line: &str| -> String {
+            let (body, nl) = split_newline(line);
+            // Blank lines stay blank: the pad would never be seen.
+            if body.trim().is_empty() {
+                return format!("{body}{nl}");
+            }
+            format!("{pad}{body}{nl}")
+        };
+        self.rewrite_selected_lines(&wrap);
+    }
+
+    /// Removes one level of indentation from the selection (`actUnindent`).
+    pub fn unindent_selection(&self) {
+        let width = self.tab_width() as usize;
+        let wrap = move |line: &str| -> String {
+            let (body, nl) = split_newline(line);
+            let removed = body
+                .chars()
+                .take(width)
+                .take_while(|c| *c == ' ' || *c == '\t')
+                .count();
+            format!("{}{}{}", &body[removed..], "", nl)
+        };
+        self.rewrite_selected_lines(&wrap);
+    }
+
+    /// The editor's tab width in columns.
+    fn tab_width(&self) -> u16 {
+        // The GtkSourceView owns the setting; fall back to the project
+        // default when it is unavailable.
+        u16::try_from(self.view.tab_width()).unwrap_or(4)
+    }
+
+    /// Inserts text at the cursor, recording an undo snapshot.
+    pub fn insert_at_cursor(&self, text: &str) {
+        self.snapshot_undo();
+        let mut cursor = self.buffer.iter_at_mark(&self.buffer.get_insert());
+        self.buffer.insert(&mut cursor, text);
+    }
+
+    /// Inserts the current date at the cursor (`actInsertDate`).
+    pub fn insert_date(&self) {
+        let out = std::process::Command::new("date")
+            .arg("+%Y-%m-%d")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .unwrap_or_default();
+        self.insert_at_cursor(out.trim_end());
+    }
+
+    /// Selects the whole line the cursor is on.
+    pub fn select_line(&self) {
+        let start = self.line_start_iter();
+        let end = self.line_end_iter();
+        self.buffer.select_range(&start, &end);
+    }
+
+    /// Selects the whole buffer.
+    pub fn select_all(&self) {
+        let start = self.buffer.start_iter();
+        let end = self.buffer.end_iter();
+        self.buffer.select_range(&start, &end);
+    }
+
     /// Sets the language of the buffer from the file extension.
     pub fn apply_language(&self) {
         let manager = LanguageManager::default();
@@ -931,4 +1221,12 @@ fn buffer_text(buffer: &sourceview::Buffer) -> String {
     buffer
         .text(&buffer.start_iter(), &buffer.end_iter(), false)
         .to_string()
+}
+
+/// Splits a line into its body and its trailing newline, if any.
+fn split_newline(line: &str) -> (String, String) {
+    match line.find('\n') {
+        Some(idx) => (line[..idx].to_string(), line[idx..].to_string()),
+        None => (line.to_string(), String::new()),
+    }
 }

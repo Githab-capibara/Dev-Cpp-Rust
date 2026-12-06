@@ -256,12 +256,12 @@ pub struct ProjectOptions {
     pub include_version_info: bool,
     /// Whether Windows XP themes are supported.
     pub support_xp_themes: bool,
-    /// Index into the compiler set table.
     /// Index of the compiler set.
     pub compiler_set: i32,
-    /// Per-option compiler switches (index => enabled).
-    /// Per-switch compiler option flags.
-    pub compiler_options: Vec<i32>,
+    /// Per-option compiler switch values, indexed like
+    /// [`crate::compiler_options::OPTION_DEFS`]. `0` means off; for options with
+    /// a choice list the value is the choice index.
+    pub compiler_options: Vec<u32>,
     /// Version information block.
     pub version_info: VersionInfo,
 }
@@ -611,7 +611,7 @@ impl Project {
         let settings = ini.get_str("Project", "CompilerSettings", "");
         opts.compiler_options = settings
             .split(',')
-            .filter_map(|s| s.trim().parse::<i32>().ok())
+            .filter_map(|s| s.trim().parse::<u32>().ok())
             .collect();
 
         let vi = &mut opts.version_info;

@@ -35,6 +35,35 @@ pub struct EditorConfig {
     pub show_minimap: bool,
     /// Wrap long lines.
     pub word_wrap: bool,
+    /// Indentation width; Dev-C++ keeps it separate from `tab_width`
+    /// ("Editor Options" → General → Indentation).
+    pub indent_width: u16,
+    /// Show the right margin line.
+    pub right_margin_visible: bool,
+    /// Column the right margin is drawn at (0 = off).
+    pub right_margin_position: u16,
+    /// Colour of the right margin, as `#rrggbb`.
+    pub right_margin_color: String,
+    /// Colour scheme name; Dev-C++ ships several as `.ini` theme files.
+    pub style_scheme: String,
+    /// Highlight symbols under the cursor (Dev-C++ "Highlight matching symbols").
+    pub highlight_matching_symbols: bool,
+    /// Remove trailing whitespace of edited lines on save.
+    pub trailing_ws_trim: bool,
+    /// Home key moves to the first non-blank character first, then column 0.
+    pub smart_home_end: bool,
+    /// Allow the caret to move past the end of the line.
+    pub caret_past_eol: bool,
+    /// Caret style (0 = caret, 1 = block, 2 = underline).
+    pub caret_style: u16,
+    /// Keep the active file backed up on every save.
+    pub backup_enabled: bool,
+    /// How many backups to rotate per file.
+    pub backup_count: u8,
+    /// Save the active file every `autosave_interval` seconds.
+    pub autosave_enabled: bool,
+    /// Auto-save interval in seconds; 0 disables the timer.
+    pub autosave_interval: u16,
 }
 
 impl Default for EditorConfig {
@@ -51,6 +80,20 @@ impl Default for EditorConfig {
             brace_matching: true,
             show_minimap: false,
             word_wrap: false,
+            indent_width: 4,
+            right_margin_visible: false,
+            right_margin_position: 80,
+            right_margin_color: "#c0c0c0".to_string(),
+            style_scheme: String::new(),
+            highlight_matching_symbols: true,
+            trailing_ws_trim: false,
+            smart_home_end: true,
+            caret_past_eol: false,
+            caret_style: 0,
+            backup_enabled: false,
+            backup_count: 1,
+            autosave_enabled: false,
+            autosave_interval: 300,
         }
     }
 }
@@ -75,6 +118,12 @@ pub struct BuildConfig {
     pub profiler: String,
     /// Number of parallel jobs; `0` means "auto".
     pub parallel_jobs: usize,
+    /// Whether "Pause console programs after return" is on. Dev-C++ keeps the
+    /// console window open after a console program exits so its output stays
+    /// readable (`EnviroFrm` → Execution).
+    pub pause_console: bool,
+    /// Command used to profile a program; Dev-C++ runs `gprof <exe> gmon.out`.
+    pub profile_cmd: String,
 }
 
 impl Default for BuildConfig {
@@ -88,6 +137,8 @@ impl Default for BuildConfig {
             formatter: "astyle".to_string(),
             profiler: "gprof".to_string(),
             parallel_jobs: 0,
+            pause_console: true,
+            profile_cmd: "gprof".to_string(),
         }
     }
 }
@@ -227,5 +278,49 @@ mod tests {
         config.push_recent(Path::new("/tmp/p0.dev"));
         assert_eq!(config.recent_projects.len(), 10);
         assert_eq!(config.recent_projects[0], PathBuf::from("/tmp/p0.dev"));
+    }
+}
+
+#[cfg(test)]
+mod compat_tests {
+    use super::*;
+
+    #[test]
+    fn old_configs_still_load() {
+        // A config written before the parity fields existed must deserialise
+        // with the new defaults filled in, never error out.
+        let old = r#"font_family = "Monospace"
+font_size = 12
+show_line_numbers = true
+highlight_current_line = true
+show_whitespace = false
+tab_width = 4
+insert_spaces = true
+auto_indent = true
+brace_matching = true
+show_minimap = false
+word_wrap = false
+"#;
+        let cfg: EditorConfig = toml::from_str(old).expect("old editor config");
+        assert_eq!(cfg.tab_width, 4);
+        assert_eq!(cfg.indent_width, 4);
+        assert_eq!(cfg.right_margin_position, 80);
+        assert!(cfg.smart_home_end);
+    }
+
+    #[test]
+    fn round_trip_keeps_new_fields() {
+        let cfg = EditorConfig {
+            indent_width: 2,
+            right_margin_visible: true,
+            right_margin_position: 100,
+            style_scheme: "Ocean".to_string(),
+            autosave_enabled: true,
+            autosave_interval: 60,
+            ..EditorConfig::default()
+        };
+        let text = toml::to_string(&cfg).expect("serialize");
+        let back: EditorConfig = toml::from_str(&text).expect("deserialize");
+        assert_eq!(cfg, back);
     }
 }

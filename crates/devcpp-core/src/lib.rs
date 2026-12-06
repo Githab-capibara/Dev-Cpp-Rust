@@ -9,6 +9,7 @@
 //! tested without a display server.
 
 pub mod build;
+pub mod compiler_options;
 pub mod completion;
 pub mod config;
 pub mod debugger;

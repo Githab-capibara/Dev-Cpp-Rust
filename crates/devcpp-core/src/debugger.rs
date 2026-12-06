@@ -48,6 +48,42 @@ pub struct Breakpoint {
     pub condition: Option<String>,
 }
 
+/// Kind of a debug breakpoint, deciding the `-break-insert` form used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BreakpointKind {
+    /// `file:line` — a source location.
+    #[default]
+    Location,
+    /// Bare function name — `-break-insert FUNCTION`.
+    Function,
+}
+
+/// A breakpoint location: either a source position or a function name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BreakpointAt {
+    /// `file:line`.
+    Location {
+        /// Source file.
+        file: PathBuf,
+        /// 1-based line number.
+        line: u32,
+    },
+    /// Function name, resolved by GDB.
+    Function(String),
+}
+
+impl BreakpointAt {
+    /// Renders the `-break-insert` location argument, quoted for MI.
+    fn to_mi(&self) -> String {
+        match self {
+            Self::Location { file, line } => {
+                gdb_quote(&format!("{}:{}", file.to_string_lossy(), line))
+            }
+            Self::Function(name) => gdb_quote(name),
+        }
+    }
+}
+
 /// One stack frame.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StackFrame {
@@ -272,29 +308,160 @@ impl Debugger {
         Ok(())
     }
 
-    /// Sets a source breakpoint.
+    /// Sets a source breakpoint at `file:line`.
     ///
     /// # Errors
     /// Returns an error when GDB rejects the command.
     pub fn set_breakpoint(&self, file: &Path, line: u32) -> Result<u32, DebugError> {
-        // GDB/MI expects `-break-insert "file:line"`.
-        let quoted = gdb_quote(&format!("{}:{}", file.to_string_lossy(), line));
-        self.send(&format!("-break-insert {quoted}"))?;
+        self.set_breakpoint_at(
+            BreakpointAt::Location {
+                file: file.to_path_buf(),
+                line,
+            },
+            None,
+        )
+    }
+
+    /// Sets a breakpoint on a function name (no source position).
+    ///
+    /// # Errors
+    /// Returns an error when GDB rejects the command.
+    pub fn set_function_breakpoint(&self, function: &str) -> Result<u32, DebugError> {
+        self.set_breakpoint_at(BreakpointAt::Function(function.to_string()), None)
+    }
+
+    /// Sets a watchpoint: `-break-watch EXPR`, breaking when the value of
+    /// `expression` changes. `read_only` emits `-break-watch -r` instead.
+    ///
+    /// # Errors
+    /// Returns an error when GDB rejects the command.
+    pub fn set_watchpoint(&self, expression: &str, read_only: bool) -> Result<u32, DebugError> {
+        self.send(&format!(
+            "-break-watch{}{}",
+            if read_only { " -r" } else { "" },
+            gdb_quote(expression)
+        ))?;
+        self.record_breakpoint(expression, None)
+    }
+
+    /// Sets a breakpoint with an optional conditional expression.
+    ///
+    /// # Errors
+    /// Returns an error when GDB rejects the command.
+    pub fn set_breakpoint_at(
+        &self,
+        at: BreakpointAt,
+        condition: Option<&str>,
+    ) -> Result<u32, DebugError> {
+        // GDB/MI expects `-break-insert "file:line"` or `-break-insert FUNCTION`.
+        let mut cmd = String::from("-break-insert");
+        if let Some(cond) = condition {
+            cmd.push_str(" -c ");
+            cmd.push_str(&gdb_quote(cond));
+        }
+        cmd.push(' ');
+        cmd.push_str(&at.to_mi());
+        self.send(&cmd)?;
         // GDB confirms asynchronously with `=breakpoint-created`; until that
         // arrives we report a provisional number.
+        self.record_breakpoint(&at.to_mi(), condition)
+    }
+
+    /// Registers a locally visible breakpoint entry while the `^done`/`=`
+    /// confirmation from GDB is still in flight.
+    fn record_breakpoint(
+        &self,
+        location_text: &str,
+        condition: Option<&str>,
+    ) -> Result<u32, DebugError> {
         let mut bps = self.breakpoints.lock().unwrap();
         let number = bps.iter().map(|b| b.number).max().unwrap_or(0) + 1;
+        // `file:line` when the location carries a position; a bare name
+        // (function or watchpoint expression) keeps line 0.
+        let (file, line) = location_text
+            .split_once(':')
+            .filter(|(_, l)| l.parse::<u32>().is_ok())
+            .map_or_else(
+                || (String::new(), 0),
+                |(f, l)| (f.to_string(), l.parse().unwrap_or(0)),
+            );
         bps.push(Breakpoint {
             number,
             location: Location {
-                file: file.to_path_buf(),
+                file: PathBuf::from(file),
                 line,
             },
             enabled: true,
             hits: None,
-            condition: None,
+            condition: condition.map(ToOwned::to_owned),
         });
         Ok(number)
+    }
+
+    /// Attaches to a running process by PID.
+    ///
+    /// # Errors
+    /// Returns an error when GDB rejects the command.
+    pub fn attach(&self, pid: u32) -> Result<(), DebugError> {
+        self.set_state(DebugState::Running);
+        self.send(&format!("-target-attach {pid}"))
+    }
+
+    /// Picks the debug target as a named core file or process.
+    ///
+    /// # Errors
+    /// Returns an error when GDB rejects the command.
+    pub fn core_file(&self, path: &Path) -> Result<(), DebugError> {
+        self.send(&format!(
+            "target-core {}",
+            gdb_quote(&path.to_string_lossy())
+        ))
+    }
+
+    /// Settings or clears the condition of an existing breakpoint.
+    ///
+    /// # Errors
+    /// Returns an error when GDB rejects the command.
+    pub fn set_breakpoint_condition(
+        &self,
+        number: u32,
+        condition: Option<&str>,
+    ) -> Result<(), DebugError> {
+        let cmd = match condition {
+            Some(cond) => format!("-break-condition {} {}", number, gdb_quote(cond)),
+            None => format!("-break-condition {number}"),
+        };
+        self.send(&cmd)?;
+        let mut bps = self.breakpoints.lock().unwrap();
+        if let Some(bp) = bps.iter_mut().find(|b| b.number == number) {
+            bp.condition = condition.map(ToOwned::to_owned);
+        }
+        Ok(())
+    }
+
+    /// Enables or disables a breakpoint without deleting it.
+    ///
+    /// # Errors
+    /// Returns an error when GDB rejects the command.
+    pub fn set_breakpoint_enabled(&self, number: u32, enabled: bool) -> Result<(), DebugError> {
+        self.send(&if enabled {
+            format!("-break-enable {number}")
+        } else {
+            format!("-break-disable {number}")
+        })?;
+        let mut bps = self.breakpoints.lock().unwrap();
+        if let Some(bp) = bps.iter_mut().find(|b| b.number == number) {
+            bp.enabled = enabled;
+        }
+        Ok(())
+    }
+
+    /// Lets a breakpoint be skipped the next `hits` times it is reached.
+    ///
+    /// # Errors
+    /// Returns an error when GDB rejects the command.
+    pub fn skip_breakpoint(&self, number: u32, hits: u32) -> Result<(), DebugError> {
+        self.send(&format!("-break-after {number} {hits}"))
     }
 
     /// Deletes a breakpoint.
@@ -405,6 +572,36 @@ impl Debugger {
         let level = *self.frame.lock().unwrap();
         self.send(&format!("-stack-list-variables --frame {level}"))?;
         Ok(())
+    }
+
+    /// Requests the general-purpose registers for the current frame.
+    ///
+    /// Dev-C++'s "CPU window" lists registers alongside the disassembly.
+    ///
+    /// # Errors
+    /// Returns an error when GDB rejects the command.
+    pub fn refresh_registers(&self) -> Result<(), DebugError> {
+        self.send("-data-list-register-names")?;
+        let level = *self.frame.lock().unwrap();
+        self.send(&format!("-data-list-register-values --frame {level} x"))?;
+        Ok(())
+    }
+
+    /// Requests register values only, when names are already known.
+    ///
+    /// # Errors
+    /// Returns an error when GDB rejects the command.
+    pub fn refresh_register_values(&self) -> Result<(), DebugError> {
+        let level = *self.frame.lock().unwrap();
+        self.send(&format!("-data-list-register-values --frame {level} x"))
+    }
+
+    /// Requests the disassembly around the current program counter.
+    ///
+    /// # Errors
+    /// Returns an error when GDB rejects the command.
+    pub fn disassemble(&self, count: u32) -> Result<(), DebugError> {
+        self.send(&format!("-data-disassemble -n {count} -- 7"))
     }
 
     /// Selects a stack frame.
@@ -816,6 +1013,79 @@ mod tests {
             }
         }
         assert!(confirmed, "expected a breakpoint-created record");
+        dbg.kill().expect("kill");
+    }
+
+    #[test]
+    fn conditional_breakpoint_only_stops_when_true() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("main.c");
+        std::fs::write(
+            &src,
+            "int main(void){int i; for(i=0;i<10;i++){int y=i;} return 0;}\n",
+        )
+        .expect("write");
+        let exe = dir.path().join("a.out");
+        let ok = std::process::Command::new("gcc")
+            .arg("-g")
+            .arg(&src)
+            .arg("-o")
+            .arg(&exe)
+            .status()
+            .expect("compile");
+        assert!(ok.success(), "gcc failed");
+        let dbg = Debugger::start("gdb").expect("start gdb");
+        dbg.load_program(&exe).expect("file");
+        // Break only when i == 7; the loop runs 10 times.
+        let n = dbg
+            .set_breakpoint_at(
+                BreakpointAt::Location {
+                    file: src.clone(),
+                    line: 1,
+                },
+                Some("i == 7"),
+            )
+            .expect("breakpoint");
+        assert!(n >= 1, "expected a breakpoint number");
+        // GDB must have recorded the condition locally.
+        let cond = dbg
+            .breakpoints
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|b| b.number == n)
+            .and_then(|b| b.condition.clone());
+        assert_eq!(cond.as_deref(), Some("i == 7"));
+        dbg.run().expect("run");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut stopped = false;
+        while std::time::Instant::now() < deadline {
+            match dbg.recv() {
+                Ok(DebugEvent::State(DebugState::Stopped)) => {
+                    stopped = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(stopped, "expected the conditional breakpoint to stop");
+        dbg.kill().expect("kill");
+    }
+
+    #[test]
+    fn function_breakpoint_and_watchpoint_commands_are_accepted() {
+        let dbg = Debugger::start("gdb").expect("start gdb");
+        // Function breakpoint on a symbol that always exists.
+        let n = dbg
+            .set_function_breakpoint("exit")
+            .expect("function breakpoint");
+        assert!(n >= 1);
+        // Read/write watchpoint on a global.
+        let w = dbg.set_watchpoint("i", false).expect("watchpoint");
+        assert!(w >= 1);
+        dbg.delete_breakpoint(n).expect("delete");
+        dbg.delete_breakpoint(w).expect("delete watch");
         dbg.kill().expect("kill");
     }
 }

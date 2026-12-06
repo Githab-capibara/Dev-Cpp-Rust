@@ -115,7 +115,16 @@ pub fn parse(output: &str) -> (Vec<Diagnostic>, Vec<String>) {
 #[must_use]
 pub fn parse_line(line: &str) -> Option<Diagnostic> {
     let trimmed = line.trim_start();
-    // "<file>:<line>[:<col>]: <severity>: <message>"
+    // "<file>:<line>[:<col>]: <severity>: <message>" — GCC and Clang.
+    if let Some(d) = parse_gcc_line(trimmed) {
+        return Some(d);
+    }
+    // "<file>(<line>,<col>): <severity> <code>: <message>" — MSVC.
+    parse_msvc_line(trimmed)
+}
+
+/// GCC/Clang form: `file:line:col: error: message`.
+fn parse_gcc_line(trimmed: &str) -> Option<Diagnostic> {
     let (file, line_no, column, rest) = split_location(trimmed)?;
     let (severity, message) = split_severity(rest)?;
     Some(Diagnostic {
@@ -126,6 +135,84 @@ pub fn parse_line(line: &str) -> Option<Diagnostic> {
         message,
         source_line: None,
     })
+}
+
+/// MSVC form: `file(line,col): error C2146: message` or `file(line): warning`.
+///
+/// Dev-C++ parses this too so that projects imported from MSVC keep their
+/// jump-to-error behaviour (`Source/Compiler.pas`).
+/// Splits the text after `file(line,col)` into severity and the remainder.
+fn msvc_severity_rest(rest: &str) -> Option<(Severity, &str)> {
+    let severity = [
+        ("fatal error", Severity::Error),
+        ("error", Severity::Error),
+        ("warning", Severity::Warning),
+        ("note", Severity::Note),
+    ]
+    .iter()
+    .find(|(prefix, _)| rest.starts_with(prefix))?;
+    Some((severity.1, &rest[severity.0.len()..]))
+}
+
+fn parse_msvc_line(s: &str) -> Option<Diagnostic> {
+    let open = s.find('(')?;
+    let close = s[open..].find(')')? + open;
+    let file = &s[..open];
+    if file.is_empty() {
+        return None;
+    }
+    let coords = &s[open + 1..close];
+    let (line_part, column) = match coords.split_once(',') {
+        Some((l, c)) => (l, Some(c)),
+        None => (coords, None),
+    };
+    let line_no = line_part.trim().parse::<u32>().ok();
+    let column = column.and_then(|c| c.trim().parse::<u32>().ok());
+
+    let rest = s[close + 1..]
+        .trim_start()
+        .strip_prefix(':')
+        .unwrap_or(&s[close + 1..])
+        .trim_start();
+    // "error C2146: syntax error" / "fatal error C1189" / "warning C4244".
+    let severity_and_after = msvc_severity_rest(rest)?;
+    // An optional numeric code like "C2146" precedes the colon.
+    let (severity, after) = severity_and_after;
+    let after = after.trim_start();
+    let code = code_prefix(after);
+    let message = after[code.len()..]
+        .trim_start()
+        .strip_prefix(':')
+        .unwrap_or(after);
+    let message = message.trim().to_string();
+    Some(Diagnostic {
+        file: Some(PathBuf::from(file)),
+        line: line_no,
+        column,
+        severity,
+        message: if code.is_empty() {
+            message
+        } else {
+            format!("{code}: {message}")
+        },
+        source_line: None,
+    })
+}
+
+/// The leading `C<number>` MSVC code, if any.
+fn code_prefix(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&b'C') && bytes.first() != Some(&b'c') {
+        return "";
+    }
+    let mut i = 1;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 1 {
+        return "";
+    }
+    &s[..i]
 }
 
 /// The parsed location prefix of a compiler message.
@@ -255,5 +342,42 @@ mod tests {
             source_line: None,
         };
         assert_eq!(d.location().unwrap(), "a.cpp:3:7");
+    }
+}
+
+#[cfg(test)]
+mod msvc_tests {
+    use super::*;
+
+    #[test]
+    fn parses_msvc_error_with_code() {
+        let d = parse_line("main.cpp(12,5): error C2146: syntax error : missing ';'").unwrap();
+        assert_eq!(d.file, Some(PathBuf::from("main.cpp")));
+        assert_eq!(d.line, Some(12));
+        assert_eq!(d.column, Some(5));
+        assert_eq!(d.severity, Severity::Error);
+        assert_eq!(d.message, "C2146: syntax error : missing ';'");
+    }
+
+    #[test]
+    fn parses_msvc_warning_without_column() {
+        let d = parse_line("main.cpp(42): warning C4244: conversion").unwrap();
+        assert_eq!(d.severity, Severity::Warning);
+        assert_eq!(d.line, Some(42));
+        assert_eq!(d.column, None);
+        assert_eq!(d.message, "C4244: conversion");
+    }
+
+    #[test]
+    fn parses_msvc_fatal_error() {
+        let d = parse_line("main.cpp(1): fatal error C1189: #error").unwrap();
+        assert_eq!(d.severity, Severity::Error);
+        assert!(d.message.contains("C1189"));
+    }
+
+    #[test]
+    fn rejects_non_msvc_lines() {
+        assert!(parse_line("make: *** [all] Error 1").is_none());
+        assert!(parse_line("plain text").is_none());
     }
 }
