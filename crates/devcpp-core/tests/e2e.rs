@@ -54,7 +54,7 @@ fn end_to_end_run_mode_streams_program_output() {
     let dev_path = templates::create(template, "runmode", dir.path()).expect("create");
     let project = Project::load(&dev_path).expect("load");
 
-    let job = build::start(&project, RunMode::BuildAndRun).expect("start");
+    let job = build::start(&project, RunMode::CompileAndRun).expect("start");
     let mut output = Vec::new();
     let success = loop {
         match job.recv() {

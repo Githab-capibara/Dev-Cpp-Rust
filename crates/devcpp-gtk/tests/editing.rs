@@ -20,6 +20,40 @@ fn editor_of(source: &str) -> Rc<Editor> {
     editor
 }
 
+/// Uncomment removes the marker even when no space follows it.
+#[gtk::test]
+fn uncomment_handles_a_marker_without_a_space() {
+    let editor = editor_of("//text\n");
+    editor.select_lines(1, 1);
+    editor.uncomment_selection();
+    assert_eq!(editor.text(), "text\n");
+}
+
+/// Comment operations preserve tab indentation.
+#[gtk::test]
+fn comment_preserves_tab_indentation() {
+    let editor = editor_of("\tint value;\n");
+    editor.select_lines(1, 1);
+    editor.comment_selection();
+    assert_eq!(editor.text(), "\t// int value;\n");
+    editor.select_lines(1, 1);
+    editor.uncomment_selection();
+    assert_eq!(editor.text(), "\tint value;\n");
+}
+
+/// Inline comment toggles only the current line and keeps the text after the
+/// marker.
+#[gtk::test]
+fn inline_comment_toggles_one_line() {
+    let editor = editor_of("int value = 1;\n");
+    editor.goto_line(1);
+    editor.toggle_inline_comment();
+    assert_eq!(editor.text(), "// int value = 1;\n");
+    editor.goto_line(1);
+    editor.toggle_inline_comment();
+    assert_eq!(editor.text(), "int value = 1;\n");
+}
+
 /// Comments and uncomments are exact inverses over a whole selection.
 #[gtk::test]
 fn comment_then_uncomment_round_trips() {

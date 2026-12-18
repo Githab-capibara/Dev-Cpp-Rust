@@ -69,13 +69,14 @@ pub struct EditorConfig {
 impl Default for EditorConfig {
     fn default() -> Self {
         Self {
-            font_family: "Monospace".to_string(),
-            font_size: 12,
+            font_family: "Consolas".to_string(),
+            font_size: 10,
             show_line_numbers: true,
             highlight_current_line: true,
             show_whitespace: false,
             tab_width: 4,
-            insert_spaces: true,
+            // Dev-C++ writes real tab characters by default (`WantTabs`).
+            insert_spaces: false,
             auto_indent: true,
             brace_matching: true,
             show_minimap: false,
@@ -83,7 +84,7 @@ impl Default for EditorConfig {
             indent_width: 4,
             right_margin_visible: false,
             right_margin_position: 80,
-            right_margin_color: "#c0c0c0".to_string(),
+            right_margin_color: "#ccffff".to_string(),
             style_scheme: String::new(),
             highlight_matching_symbols: true,
             trailing_ws_trim: false,

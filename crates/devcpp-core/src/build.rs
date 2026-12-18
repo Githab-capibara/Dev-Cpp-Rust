@@ -94,8 +94,10 @@ impl BuildJob {
 pub enum RunMode {
     /// Build only.
     BuildOnly,
+    /// Run the already-built executable without rebuilding it.
+    Run,
     /// Build, then run the program.
-    BuildAndRun,
+    CompileAndRun,
     /// Build, then start the program under GDB.
     BuildAndDebug,
     /// `make clean` then a full build: Dev-C++'s "Rebuild All".
@@ -135,6 +137,15 @@ pub fn start(project: &Project, mode: RunMode) -> Result<BuildJob, BuildError> {
         };
 
         let make_cmd = "make";
+
+        // Dev-C++'s Run executes the current binary. It must not trigger a
+        // rebuild, otherwise F10 silently compiles sources behind the user's
+        // back and behaves unlike the original IDE.
+        if mode == RunMode::Run {
+            let program_ok = run_and_stream(&project, &tx, &cancel_clone);
+            let _ = tx.send(BuildMessage::Finished(program_ok));
+            return;
+        }
 
         // A syntax check never reaches make: the compiler is invoked
         // directly on one file, so there is no target to ask for.
@@ -217,7 +228,7 @@ pub fn start(project: &Project, mode: RunMode) -> Result<BuildJob, BuildError> {
         if !success && !cancel_clone.load(Ordering::SeqCst) {
             let _ = tx.send(BuildMessage::Error("build failed".to_string()));
         }
-        if success && mode == RunMode::BuildAndRun {
+        if success && mode == RunMode::CompileAndRun {
             let program_ok = run_and_stream(&project, &tx, &cancel_clone);
             if !program_ok {
                 // The build itself succeeded, but the program failed.
@@ -238,7 +249,7 @@ pub fn start(project: &Project, mode: RunMode) -> Result<BuildJob, BuildError> {
 /// Runs the project executable and streams its output as build lines.
 ///
 /// Returns whether the program exited successfully. Used after a successful
-/// build in `RunMode::BuildAndRun`, mirroring Dev-C++'s output panel, which
+/// build in `RunMode::CompileAndRun`, mirroring Dev-C++'s output panel, which
 /// shows the program's output under the compiler messages.
 fn run_and_stream(project: &Project, tx: &Sender<BuildMessage>, cancel: &Arc<AtomicBool>) -> bool {
     let _ = tx.send(BuildMessage::Phase(BuildPhase::Running));
@@ -345,10 +356,10 @@ fn num_jobs() -> usize {
 #[must_use]
 fn make_targets(mode: RunMode) -> &'static [&'static str] {
     match mode {
-        RunMode::BuildOnly | RunMode::BuildAndRun | RunMode::BuildAndDebug => &["all"],
+        RunMode::BuildOnly | RunMode::CompileAndRun | RunMode::BuildAndDebug => &["all"],
         RunMode::Rebuild => &["clean", "all"],
         RunMode::Clean => &["clean"],
-        RunMode::SyntaxCheck => &[],
+        RunMode::Run | RunMode::SyntaxCheck => &[],
     }
 }
 
@@ -510,7 +521,7 @@ mod tests {
             ..Unit::default()
         });
 
-        let job = start(&project, RunMode::BuildAndRun).expect("start build");
+        let job = start(&project, RunMode::CompileAndRun).expect("start build");
         let mut output: Vec<String> = Vec::new();
         let mut finished = None;
         loop {
@@ -593,7 +604,7 @@ mod tests {
             "Compile runs the default target"
         );
         assert_eq!(
-            make_targets(RunMode::BuildAndRun),
+            make_targets(RunMode::CompileAndRun),
             &["all"],
             "Compile and Run still only builds"
         );

@@ -44,6 +44,19 @@ fn notes_are_counted_as_nothing() {
     assert_eq!(panel.summary(), None, "no tally line without a problem");
 }
 
+/// "Jump to error" must skip warnings and notes.
+#[gtk::test]
+fn first_error_ignores_warnings_and_notes() {
+    let panel = devcpp_gtk::panels::OutputPanel::new();
+    panel.add_diagnostic(&diagnostic(Severity::Warning));
+    panel.add_diagnostic(&diagnostic(Severity::Note));
+    panel.add_diagnostic(&diagnostic(Severity::Error));
+    assert_eq!(
+        panel.first_error().map(|d| d.severity),
+        Some(Severity::Error)
+    );
+}
+
 /// A clean build has no tally line, so the log ends without a bogus
 /// "0 error(s), 0 warning(s)".
 #[gtk::test]

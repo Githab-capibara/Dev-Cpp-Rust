@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use gtk::prelude::*;
 use gtk::{gdk, glib};
+use sourceview::prelude::*;
 
 use devcpp_core::build::{self, BuildJob, BuildMessage, RunMode};
 use devcpp_core::config::Config;
@@ -17,9 +18,14 @@ use devcpp_core::toolchain::Toolchain;
 
 use crate::compiler_options_dialog::show_compiler_options;
 use crate::editor::Editor;
-use crate::panels::{self, ClassPanel, DebugPanel, OutputPanel, ProjectPanel, TodoPanel};
+use crate::panels::{
+    self, ClassPanel, DebugPanel, FindResultsPanel, OutputPanel, ProjectPanel, TodoPanel,
+};
 use crate::panels::{show_error, show_info};
 use crate::project_options::show_project_options;
+#[path = "shortcuts.rs"]
+mod shortcuts;
+use shortcuts::ACCELERATORS;
 
 /// Shared application state.
 pub(crate) struct AppState {
@@ -151,6 +157,7 @@ fn remember_project(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, path: &Path) {
     }
     let recent = state.borrow().config.recent_projects.clone();
     RECENT_SLOTS.with(|slot| *slot.borrow_mut() = recent);
+    sync_recent_actions(ui, state);
     install_menu(ui, state);
 }
 
@@ -170,11 +177,9 @@ fn build_ui(app: &gtk::Application) {
 
     let window = gtk::ApplicationWindow::builder()
         .application(app)
-        .title("devcpp — Dev-C++ for Linux")
-        .default_width(1200)
-        .default_height(760)
-        // An IDE opens maximized, like Dev-C++ on Windows.
-        .maximized(true)
+        .title("Embarcadero Dev-C++")
+        .default_width(1285)
+        .default_height(689)
         .build();
 
     let notebook = gtk::Notebook::builder().hexpand(true).vexpand(true).build();
@@ -185,14 +190,17 @@ fn build_ui(app: &gtk::Application) {
     let todo_panel = Rc::new(TodoPanel::new());
     let output_panel = Rc::new(OutputPanel::new());
     let debug_panel = Rc::new(DebugPanel::new());
+    let console_panel = Rc::new(OutputPanel::new());
+    let find_results_panel = Rc::new(FindResultsPanel::new());
 
-    // Left side: project tree over class browser.
+    // Left side: project tree, class browser, debug information and To-Do.
     let side_notebook = gtk::Notebook::builder().vexpand(true).build();
     side_notebook.append_page(
         &project_panel.widget,
         Some(&gtk::Label::new(Some("Project"))),
     );
     side_notebook.append_page(&class_panel.widget, Some(&gtk::Label::new(Some("Classes"))));
+    side_notebook.append_page(&debug_panel.widget, Some(&gtk::Label::new(Some("Debug"))));
     side_notebook.append_page(&todo_panel.widget, Some(&gtk::Label::new(Some("To-Do"))));
     let side_scroller = gtk::ScrolledWindow::builder()
         .hexpand(false)
@@ -207,23 +215,47 @@ fn build_ui(app: &gtk::Application) {
     let bottom_box = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .build();
-    bottom_box.set_size_request(-1, 220);
+    bottom_box.set_size_request(-1, 169);
 
     let paned = gtk::Paned::builder()
         .orientation(gtk::Orientation::Horizontal)
         .build();
     paned.set_start_child(Some(&side_box));
     paned.set_end_child(Some(&notebook));
-    paned.set_position(260);
+    paned.set_position(209);
 
-    // Bottom: compiler output over debug panel.
+    // Bottom: compiler output, debug information, find results and console.
     let bottom_notebook = gtk::Notebook::builder().hexpand(true).build();
     bottom_notebook.append_page(
         &output_panel.widget,
-        Some(&gtk::Label::new(Some("Compiler Output"))),
+        Some(&gtk::Label::new(Some("Compiler"))),
     );
-    bottom_notebook.append_page(&debug_panel.widget, Some(&gtk::Label::new(Some("Debug"))));
-    bottom_notebook.set_size_request(-1, 220);
+    bottom_notebook.append_page(
+        &debug_panel.widget,
+        Some(&gtk::Label::new(Some("Debugging"))),
+    );
+    bottom_notebook.append_page(
+        &console_panel.widget,
+        Some(&gtk::Label::new(Some("Console"))),
+    );
+    bottom_notebook.append_page(
+        &find_results_panel.widget,
+        Some(&gtk::Label::new(Some("Find results"))),
+    );
+    // Resource and compile-log tabs mirror Dev-C++'s bottom panel; they are
+    // plain log views wired up by the build/debug pipeline as the project
+    // grows, and they keep the tab count at parity with the original.
+    let resource_panel = Rc::new(OutputPanel::new());
+    bottom_notebook.append_page(
+        &resource_panel.widget,
+        Some(&gtk::Label::new(Some("Resource"))),
+    );
+    let compile_log_panel = Rc::new(OutputPanel::new());
+    bottom_notebook.append_page(
+        &compile_log_panel.widget,
+        Some(&gtk::Label::new(Some("Compile log"))),
+    );
+    bottom_notebook.set_size_request(-1, 169);
 
     let main_paned = gtk::Paned::builder()
         .orientation(gtk::Orientation::Vertical)
@@ -240,24 +272,31 @@ fn build_ui(app: &gtk::Application) {
         }
     });
 
+    // Dev-C++'s status bar has three panels: message, position and the
+    // insert/overwrite mode indicator.
     let statusbar = gtk::Label::new(Some("Ready"));
     statusbar.set_xalign(0.0);
     statusbar.set_margin_start(6);
     statusbar.set_margin_end(6);
     statusbar.set_hexpand(true);
-    // Dev-C++'s second status field: `Line: 12 Col: 5`, always the right edge.
     let cursor_field = gtk::Label::new(None);
     cursor_field.set_xalign(1.0);
     cursor_field.set_margin_end(6);
+    let mode_field = gtk::Label::new(Some("Insert"));
+    mode_field.set_xalign(0.5);
+    mode_field.set_size_request(80, -1);
     let status_row = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .build();
     status_row.append(&statusbar);
     status_row.append(&cursor_field);
+    status_row.append(&mode_field);
     let toolbar = build_toolbar();
+    let menu_bar = gtk::PopoverMenuBar::from_model(None::<&gio::Menu>);
     let vbox = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .build();
+    vbox.append(&menu_bar);
     vbox.append(&toolbar);
     vbox.append(&main_paned);
     vbox.append(&status_row);
@@ -265,18 +304,42 @@ fn build_ui(app: &gtk::Application) {
 
     let ui = Rc::new(Ui {
         window,
+        action_group: gio::SimpleActionGroup::new(),
+        menu_bar,
         notebook,
+        bottom_notebook,
         project_panel,
         class_panel,
         todo_panel,
         output_panel,
         debug_panel,
+        find_results_panel,
         statusbar,
         cursor_field,
+        mode_field,
         status_row,
         side_box,
         bottom_box,
     });
+
+    // Find results: a click in the bottom "Find results" panel jumps to the
+    // hit, like Dev-C++'s Find results tab.
+    let ui_find = Rc::clone(&ui);
+    let state_find = Rc::clone(&state);
+    ui.find_results_panel
+        .view
+        .connect_row_activated(move |_, path, _| {
+            let Some(index) = path.indices().first().map(|index| *index as usize) else {
+                return;
+            };
+            let Some((file, line)) = ui_find.find_results_panel.target(index) else {
+                return;
+            };
+            open_file(&ui_find, &state_find, &file);
+            if let Some(editor) = current_editor(&ui_find, &state_find) {
+                editor.goto_line(line);
+            }
+        });
 
     install_actions(app, &ui, &state);
     install_menu(&ui, &state);
@@ -323,16 +386,27 @@ fn install_window_keys(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
 /// The widgets the actions operate on.
 pub(crate) struct Ui {
     pub(crate) window: gtk::ApplicationWindow,
+    /// Shared action group; dynamic menu rows are synchronized into it.
+    action_group: gio::SimpleActionGroup,
+    /// Permanent menu row under the title bar.
+    menu_bar: gtk::PopoverMenuBar,
     notebook: gtk::Notebook,
+    /// Bottom notebook (Compiler Output / Debugging / Console / Find results / …).
+    bottom_notebook: gtk::Notebook,
     pub(crate) project_panel: Rc<ProjectPanel>,
     class_panel: Rc<ClassPanel>,
     /// The To-Do list of the project (View → To-Do).
     todo_panel: Rc<TodoPanel>,
     output_panel: Rc<OutputPanel>,
     debug_panel: Rc<DebugPanel>,
+    /// Search results mirrored into the bottom "Find results" panel.
+    find_results_panel: Rc<FindResultsPanel>,
     statusbar: gtk::Label,
     /// `Line: X Col: Y`, updated on every caret move.
     cursor_field: gtk::Label,
+    /// Insert/Overwrite indicator.
+    #[allow(dead_code, reason = "kept for the status-bar parity layout")]
+    mode_field: gtk::Label,
     /// The row holding both status fields; View → Status Bar hides it whole.
     status_row: gtk::Box,
     /// Side column (project manager + class browser), toggled by the View menu.
@@ -340,42 +414,6 @@ pub(crate) struct Ui {
     /// Bottom column (compiler output + debug), toggled by the View menu.
     bottom_box: gtk::Box,
 }
-
-/// Global accelerators, in GTK4 `<Control>f9` syntax.
-const ACCELERATORS: &[(&str, &str)] = &[
-    ("build", "<Control>F9"),
-    ("run", "<Control>F10"),
-    // Dev-C++ binds Rebuild to F12 (Compiling wiki); Compile and Run keep
-    // the clone's Ctrl+F9/F10 so plain F9/F10 stay free for the terminal.
-    ("rebuild", "F12"),
-    ("debug", "<Control>F8"),
-    ("new-file", "<Control>n"),
-    ("open", "<Control>o"),
-    ("save", "<Control>s"),
-    ("save-as", "<Shift><Control>s"),
-    ("quit", "<Control>q"),
-    ("complete", "<Control>space"),
-    // F2 toggles a bookmark in Dev-C++ (Edit → Bookmarks); F4 toggles a
-    // breakpoint in its Debug menu. `debug` keeps Ctrl+F8 so F8 stays free.
-    ("toggle-bookmark", "F2"),
-    ("edit-goto-bookmark", "<Shift>F2"),
-    ("toggle-breakpoint", "F4"),
-    ("find", "<Control>f"),
-    ("replace", "<Control>h"),
-    // F3 is Dev-C++'s "Search again" (next hit, no dialog); Shift+F3 goes back.
-    ("find-next", "F3"),
-    ("find-prev", "<Shift>F3"),
-    ("find-in-files", "<Control><Shift>f"),
-    ("goto-function", "<Control>g"),
-    ("format", "<Shift><Control>f"),
-    ("cut", "<Control>x"),
-    ("copy", "<Control>c"),
-    ("paste", "<Control>v"),
-    ("select-all", "<Control>a"),
-    ("font-larger", "<Control>plus"),
-    ("font-smaller", "<Control>minus"),
-    ("font-reset", "<Control>0"),
-];
 
 fn install_actions(app: &gtk::Application, ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     // Accelerators are registered on the application, which routes "win."
@@ -385,7 +423,7 @@ fn install_actions(app: &gtk::Application, ui: &Rc<Ui>, state: &Rc<RefCell<AppSt
         app.set_accels_for_action(&format!("win.{action}"), &[accelerator]);
     }
 
-    let group = gio::SimpleActionGroup::new();
+    let group = ui.action_group.clone();
 
     let add = |name: &str, handler: Box<dyn Fn()>| {
         let action = gio::SimpleAction::new(name, None);
@@ -393,18 +431,9 @@ fn install_actions(app: &gtk::Application, ui: &Rc<Ui>, state: &Rc<RefCell<AppSt
         group.add_action(&action);
     };
 
-    // Tool Manager: one action per registered tool, plus the configurator.
-    // Names are `tool.<tool name>`, so the menu and the group stay in sync.
-    let tools = state.borrow().config.tools.clone();
-    for tool in tools {
-        let name = tool.name.clone();
-        let ui_tool = ui.clone();
-        let state_tool = state.clone();
-        add(
-            &format!("tool.{name}"),
-            Box::new(move || run_tool(&name, &ui_tool, &state_tool)),
-        );
-    }
+    // Tool Manager actions are synchronized separately after every config
+    // change, so additions, renames and removals cannot leave dead rows.
+    sync_tool_actions(ui, state);
 
     let ui_tools = ui.clone();
     let state_tools = state.clone();
@@ -424,7 +453,14 @@ fn install_actions(app: &gtk::Application, ui: &Rc<Ui>, state: &Rc<RefCell<AppSt
     let state_run = state.clone();
     add(
         "run",
-        Box::new(move || run_project_now(&ui_run, &state_run)),
+        Box::new(move || run_existing_project_now(&ui_run, &state_run)),
+    );
+
+    let ui_compile_run = ui.clone();
+    let state_compile_run = state.clone();
+    add(
+        "compile-run",
+        Box::new(move || compile_and_run_project_now(&ui_compile_run, &state_compile_run)),
     );
 
     let ui_rebuild = ui.clone();
@@ -493,6 +529,36 @@ fn install_actions(app: &gtk::Application, ui: &Rc<Ui>, state: &Rc<RefCell<AppSt
     let ui_quit = ui.clone();
     add("quit", Box::new(move || ui_quit.window.close()));
 
+    let ui_print = ui.clone();
+    let state_print = state.clone();
+    add(
+        "print",
+        Box::new(move || print_active_editor(&ui_print, &state_print)),
+    );
+
+    let ui_add_todo = ui.clone();
+    let state_add_todo = state.clone();
+    add(
+        "add-todo",
+        Box::new(move || add_todo_at_cursor(&ui_add_todo, &state_add_todo)),
+    );
+
+    let ui_swap = ui.clone();
+    let state_swap = state.clone();
+    add(
+        "swap-header-source",
+        Box::new(move || swap_header_source(&ui_swap, &state_swap)),
+    );
+
+    let ui_move_view = ui.clone();
+    add(
+        "move-to-other-view",
+        Box::new(move || {
+            let fullscreen = ui_move_view.window.is_fullscreen();
+            ui_move_view.window.set_fullscreened(!fullscreen);
+        }),
+    );
+
     let ui_complete = ui.clone();
     let state_complete = state.clone();
     add(
@@ -509,6 +575,13 @@ fn install_actions(app: &gtk::Application, ui: &Rc<Ui>, state: &Rc<RefCell<AppSt
     add(
         "toggle-breakpoint",
         Box::new(move || toggle_breakpoint(&ui_break, &state_break)),
+    );
+
+    let ui_goto_break = ui.clone();
+    let state_goto_break = state.clone();
+    add(
+        "goto-breakpoint",
+        Box::new(move || goto_next_breakpoint(&ui_goto_break, &state_goto_break)),
     );
 
     // --- View: refresh the to-do list -------------------------------------
@@ -568,6 +641,29 @@ fn install_actions(app: &gtk::Application, ui: &Rc<Ui>, state: &Rc<RefCell<AppSt
         Box::new(move || {
             if let Some(editor) = current_editor(&ui_replace, &state_replace) {
                 editor.show_find(true);
+            }
+        }),
+    );
+
+    let ui_replace_all = ui.clone();
+    let state_replace_all = state.clone();
+    add(
+        "replace-all",
+        Box::new(move || {
+            if let Some(editor) = current_editor(&ui_replace_all, &state_replace_all) {
+                editor.show_find(true);
+                editor.replace_all();
+            }
+        }),
+    );
+
+    let ui_incremental = ui.clone();
+    let state_incremental = state.clone();
+    add(
+        "incremental-search",
+        Box::new(move || {
+            if let Some(editor) = current_editor(&ui_incremental, &state_incremental) {
+                editor.show_find(false);
             }
         }),
     );
@@ -654,14 +750,50 @@ fn install_actions(app: &gtk::Application, ui: &Rc<Ui>, state: &Rc<RefCell<AppSt
     let ui_about = ui.clone();
     add(
         "about",
+        Box::new(move || show_about_dialog(&ui_about.window)),
+    );
+
+    let ui_help = ui.clone();
+    add("help", Box::new(move || show_help_dialog(&ui_help.window)));
+
+    let ui_tips = ui.clone();
+    add(
+        "tips",
+        Box::new(move || show_tip_of_the_day(&ui_tips.window)),
+    );
+
+    let ui_format_options = ui.clone();
+    let state_format_options = state.clone();
+    add(
+        "format-options",
+        Box::new(move || show_format_options_dialog(&ui_format_options, &state_format_options)),
+    );
+
+    let ui_window_list = ui.clone();
+    let state_window_list = state.clone();
+    add(
+        "window-list",
+        Box::new(move || show_window_list(&ui_window_list, &state_window_list)),
+    );
+
+    let ui_next_window = ui.clone();
+    add(
+        "next-window",
+        Box::new(move || switch_editor_tab(&ui_next_window, true)),
+    );
+
+    let ui_previous_window = ui.clone();
+    add(
+        "previous-window",
+        Box::new(move || switch_editor_tab(&ui_previous_window, false)),
+    );
+
+    let ui_fullscreen = ui.clone();
+    add(
+        "fullscreen",
         Box::new(move || {
-            panels::show_info(
-                &ui_about.window,
-                "About devcpp",
-                "devcpp — a native Linux C/C++ IDE written in Rust.\n\
-             A faithful clone of Embarcadero Dev-C++ 6.x.\n\n\
-             Version 1.0.0",
-            );
+            let fullscreen = ui_fullscreen.window.is_fullscreen();
+            ui_fullscreen.window.set_fullscreened(!fullscreen);
         }),
     );
 
@@ -705,6 +837,14 @@ fn install_actions(app: &gtk::Application, ui: &Rc<Ui>, state: &Rc<RefCell<AppSt
     add(
         "goto-error",
         Box::new(move || goto_first_error(&ui_goto, &state_goto)),
+    );
+
+    // --- Search: go to line (interactive prompt) ---------------------------
+    let ui_gline = ui.clone();
+    let state_gline = state.clone();
+    add(
+        "goto-line",
+        Box::new(move || show_goto_line_dialog(&ui_gline, &state_gline)),
     );
 
     // --- Search: go to function (project symbol index) --------------------
@@ -764,11 +904,12 @@ fn install_actions(app: &gtk::Application, ui: &Rc<Ui>, state: &Rc<RefCell<AppSt
         ("comment", |e| e.comment_selection()),
         ("uncomment", |e| e.uncomment_selection()),
         ("toggle-comment", |e| e.toggle_comment_selection()),
+        ("toggle-inline-comment", |e| e.toggle_inline_comment()),
         ("indent", |e| e.indent_selection()),
         ("unindent", |e| e.unindent_selection()),
         ("insert-date", |e| e.insert_date()),
+        ("insert-comment-header", |e| e.insert_comment_header("")),
         ("select-line", |e| e.select_line()),
-        ("goto-line", |e| e.goto_line(e.cursor_line())),
     ];
     for (name, method) in macro_actions {
         let ui_op = ui.clone();
@@ -1027,35 +1168,9 @@ fn install_actions(app: &gtk::Application, ui: &Rc<Ui>, state: &Rc<RefCell<AppSt
     }
 
     // --- File: Reopen (recent projects) ------------------------------------
-    // Dev-C++'s File > Reopen lists the last projects; each entry needs its own
-    // action because a plain `append` carries no index.
-    let recent = state.borrow().config.recent_projects.clone();
-    RECENT_SLOTS.with(|slot| {
-        *slot.borrow_mut() = recent.clone();
-    });
-    // One action per slot, carrying its index as the target: a bare
-    // `win.open-recent` shares a single handler across every row, so no row
-    // could know which path it meant.
-    let registered = RECENT_ACTION_COUNT.with(|count| {
-        let previous = count.get();
-        for index in 0..previous {
-            group.remove_action(&format!("open-recent.{index}"));
-        }
-        let ui_recent = ui.clone();
-        let state_recent = state.clone();
-        for index in 0..recent.len() {
-            let action = gio::SimpleAction::new(&format!("open-recent.{index}"), None);
-            let ui_row = ui_recent.clone();
-            let state_row = state_recent.clone();
-            action.connect_activate(move |_, _| {
-                open_recent_at(&ui_row, &state_row, index);
-            });
-            group.add_action(&action);
-        }
-        count.set(recent.len());
-        previous
-    });
-    let _ = registered;
+    // Dynamic rows are synchronized after every config/menu change, so the
+    // action group and the menu model cannot drift apart.
+    sync_recent_actions(ui, state);
     let ui_reopen_menu = ui.clone();
     let state_reopen_menu = state.clone();
     add(
@@ -1068,11 +1183,58 @@ fn install_actions(app: &gtk::Application, ui: &Rc<Ui>, state: &Rc<RefCell<AppSt
                 .clear();
             let _ = state_reopen_menu.borrow().config.save();
             RECENT_SLOTS.with(|slot| slot.borrow_mut().clear());
+            sync_recent_actions(&ui_reopen_menu, &state_reopen_menu);
             install_menu(&ui_reopen_menu, &state_reopen_menu);
         }),
     );
 
     ui.window.insert_action_group("win", Some(&group));
+}
+
+/// Synchronizes `open-recent.<n>` actions with the current recent-project
+/// list. The menu model carries only an action name, so each row still needs
+/// a stable positional action.
+fn sync_recent_actions(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
+    let recent = state.borrow().config.recent_projects.clone();
+    RECENT_SLOTS.with(|slot| {
+        *slot.borrow_mut() = recent.clone();
+    });
+    let group = &ui.action_group;
+    RECENT_ACTION_COUNT.with(|count| {
+        let previous = count.get();
+        for index in 0..previous {
+            group.remove_action(&format!("open-recent.{index}"));
+        }
+        for index in 0..recent.len() {
+            let action = gio::SimpleAction::new(&format!("open-recent.{index}"), None);
+            let ui_row = ui.clone();
+            let state_row = state.clone();
+            action.connect_activate(move |_, _| {
+                open_recent_at(&ui_row, &state_row, index);
+            });
+            group.add_action(&action);
+        }
+        count.set(recent.len());
+    });
+}
+
+/// Synchronizes `tool.<name>` actions with the configured external tools.
+fn sync_tool_actions(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
+    let tools = state.borrow().config.tools.clone();
+    let group = &ui.action_group;
+    for name in group.list_actions() {
+        if name.starts_with("tool.") {
+            group.remove_action(&name);
+        }
+    }
+    for tool in tools {
+        let name = tool.name.clone();
+        let action = gio::SimpleAction::new(&format!("tool.{name}"), None);
+        let ui_tool = ui.clone();
+        let state_tool = state.clone();
+        action.connect_activate(move |_, _| run_tool(&name, &ui_tool, &state_tool));
+        group.add_action(&action);
+    }
 }
 
 /// A one-shot action over the active editor (Dev-C++ menu entry).
@@ -1139,7 +1301,9 @@ fn install_menu(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
         file_menu.append_submenu(Some("Re_open"), &recent_menu);
     }
     file_menu.append_item(&gio::MenuItem::new(None, Some("separator")));
-    file_menu.append(Some("_Quit"), Some("win.quit"));
+    file_menu.append(Some("_Print"), Some("win.print"));
+    file_menu.append_item(&gio::MenuItem::new(None, Some("separator")));
+    file_menu.append(Some("E_xit Dev-C++"), Some("win.quit"));
     menu.append_submenu(Some("_File"), &file_menu);
 
     // --- Edit --------------------------------------------------------------
@@ -1162,16 +1326,26 @@ fn install_menu(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     edit_menu.append(Some("_Comment"), Some("win.comment"));
     edit_menu.append(Some("Uncomm_ent"), Some("win.uncomment"));
     edit_menu.append(Some("Toggle Comme_nt"), Some("win.toggle-comment"));
+    edit_menu.append(
+        Some("Toggle Inline Comme_nt"),
+        Some("win.toggle-inline-comment"),
+    );
     edit_menu.append(Some("_Indent"), Some("win.indent"));
     edit_menu.append(Some("Uninde_nt"), Some("win.unindent"));
     edit_menu.append_item(&gio::MenuItem::new(None, Some("separator")));
     edit_menu.append(Some("Insert _Date"), Some("win.insert-date"));
+    edit_menu.append(
+        Some("Insert Comment _Header"),
+        Some("win.insert-comment-header"),
+    );
     edit_menu.append(Some("Complete _Code"), Some("win.complete"));
     edit_menu.append_item(&gio::MenuItem::new(None, Some("separator")));
     // Dev-C++ files these under Edit → Bookmarks (F2 / Shift+F2), and keeps
     // the breakpoint in the Debug menu only.
     edit_menu.append(Some("Toggle _Bookmark"), Some("win.toggle-bookmark"));
     edit_menu.append(Some("Goto _Next Bookmark"), Some("win.edit-goto-bookmark"));
+    edit_menu.append(Some("Add _To-Do"), Some("win.add-todo"));
+    edit_menu.append(Some("_Swap Header/Source"), Some("win.swap-header-source"));
     menu.append_submenu(Some("_Edit"), &edit_menu);
 
     // --- Search ------------------------------------------------------------
@@ -1184,6 +1358,9 @@ fn install_menu(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     search_menu.append_item(&gio::MenuItem::new(None, Some("separator")));
     search_menu.append(Some("_Go to Line…"), Some("win.goto-line"));
     search_menu.append(Some("Go to _Function…"), Some("win.goto-function"));
+    search_menu.append_item(&gio::MenuItem::new(None, Some("separator")));
+    search_menu.append(Some("_Incremental Search"), Some("win.incremental-search"));
+    search_menu.append(Some("Replace _All"), Some("win.replace-all"));
     menu.append_submenu(Some("_Search"), &search_menu);
 
     // --- View --------------------------------------------------------------
@@ -1220,7 +1397,8 @@ fn install_menu(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     // --- Execute (Dev-C++ names it Execute; the clone says Build) ----------
     let build_menu = gio::Menu::new();
     build_menu.append(Some("_Compile"), Some("win.build"));
-    build_menu.append(Some("Compile and _Run"), Some("win.run"));
+    build_menu.append(Some("_Run"), Some("win.run"));
+    build_menu.append(Some("Compile and _Run"), Some("win.compile-run"));
     // Dev-C++'s Execute menu also carries Rebuild All, Clean and Syntax
     // Check; they share the build pipeline and differ only in the make
     // target (or, for the check, the compiler invocation).
@@ -1245,7 +1423,24 @@ fn install_menu(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     debug_menu.append(Some("Toggle _Breakpoint"), Some("win.toggle-breakpoint"));
     debug_menu.append(Some("_Watch Variable…"), Some("win.add-watch"));
     debug_menu.append(Some("_Evaluate…"), Some("win.evaluate"));
+    debug_menu.append(Some("_Goto Breakpoint"), Some("win.goto-breakpoint"));
     menu.append_submenu(Some("De_bug"), &debug_menu);
+
+    // --- Formatting --------------------------------------------------------
+    // Dev-C++ has a dedicated AStyle menu with the current file and the
+    // formatter options.
+    let formatting_menu = gio::Menu::new();
+    formatting_menu.append(Some("Format _Current File"), Some("win.format"));
+    formatting_menu.append(Some("Formatting _Options…"), Some("win.format-options"));
+    menu.append_submenu(Some("F_ormatting"), &formatting_menu);
+
+    // --- Window ------------------------------------------------------------
+    let window_menu = gio::Menu::new();
+    window_menu.append(Some("_List…"), Some("win.window-list"));
+    window_menu.append(Some("_Next"), Some("win.next-window"));
+    window_menu.append(Some("_Previous"), Some("win.previous-window"));
+    window_menu.append(Some("_Full Screen"), Some("win.fullscreen"));
+    menu.append_submenu(Some("_Window"), &window_menu);
 
     // --- Tools -------------------------------------------------------------
     let tools_menu = gio::Menu::new();
@@ -1266,19 +1461,21 @@ fn install_menu(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
 
     // --- Help --------------------------------------------------------------
     let help_menu = gio::Menu::new();
+    help_menu.append(Some("_Help"), Some("win.help"));
+    help_menu.append(Some("_Tips of the Day"), Some("win.tips"));
+    help_menu.append_item(&gio::MenuItem::new(None, Some("separator")));
     help_menu.append(Some("_About"), Some("win.about"));
     menu.append_submenu(Some("_Help"), &help_menu);
 
-    // GTK4 has no menu model on windows: the menu bar lives in the header bar.
-    let menu_bar = gtk::PopoverMenuBar::from_model(Some(&menu));
-    let header = gtk::HeaderBar::builder()
-        .title_widget(&gtk::Label::new(Some("devcpp")))
-        .build();
-    header.pack_start(&menu_bar);
-    ui.window.set_titlebar(Some(&header));
+    // GTK4 has no classic `TMainMenu` widget. `PopoverMenuBar` is the GTK
+    // equivalent: it renders a permanent row of menu buttons. Dev-C++ places
+    // that row under the title bar, not inside it, so the bar is a child of
+    // the main vertical box.
+    ui.menu_bar.set_menu_model(Some(&menu));
 
     let _ = state;
 }
+
 fn build_toolbar() -> gtk::Box {
     let toolbar = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
@@ -1296,13 +1493,27 @@ fn build_toolbar() -> gtk::Box {
         button
     };
 
-    toolbar.append(&button("document-new", "New project", "win.new-project"));
+    toolbar.append(&button("document-new", "New source file", "win.new-file"));
     toolbar.append(&button("document-open", "Open project", "win.open"));
     toolbar.append(&button("document-save", "Save", "win.save"));
+    toolbar.append(&button("document-save-all", "Save all", "win.save-all"));
+    toolbar.append(&button("window-close", "Close", "win.close-tab"));
     toolbar.append(&gtk::Separator::new(gtk::Orientation::Vertical));
-    toolbar.append(&button("media-record", "Compile", "win.build"));
-    toolbar.append(&button("system-run", "Compile and run", "win.run"));
+    toolbar.append(&button("emblem-system-symbolic", "Compile", "win.build"));
+    toolbar.append(&button("system-run", "Run", "win.run"));
+    toolbar.append(&button(
+        "system-run-symbolic",
+        "Compile and run",
+        "win.compile-run",
+    ));
+    toolbar.append(&button("view-refresh", "Rebuild all", "win.rebuild"));
     toolbar.append(&button("debug-run", "Debug", "win.debug"));
+    toolbar.append(&gtk::Separator::new(gtk::Orientation::Vertical));
+    toolbar.append(&button("edit-undo", "Undo", "win.undo"));
+    toolbar.append(&button("edit-redo", "Redo", "win.redo"));
+    toolbar.append(&button("edit-find", "Find", "win.find"));
+    toolbar.append(&button("edit-replace", "Replace", "win.replace"));
+    toolbar.append(&button("go-jump", "Go to line", "win.goto-line"));
     toolbar
 }
 
@@ -1513,7 +1724,7 @@ fn jump_to_diagnostic(
 /// Jumps to the first error of the last build, like Dev-C++'s "jump to next
 /// error" button.
 fn goto_first_error(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
-    let Some(diag) = ui.output_panel.diagnostic(0) else {
+    let Some(diag) = ui.output_panel.first_error() else {
         panels::set_status(&ui.statusbar, "No errors to jump to");
         return;
     };
@@ -1648,8 +1859,12 @@ fn poll_build(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     });
 }
 
-fn run_project_now(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
-    start_build(ui, state, RunMode::BuildAndRun, "Compiling…");
+fn run_existing_project_now(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
+    start_build(ui, state, RunMode::Run, "Running…");
+}
+
+fn compile_and_run_project_now(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
+    start_build(ui, state, RunMode::CompileAndRun, "Compiling…");
 }
 
 fn debug_project_now(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
@@ -1681,6 +1896,45 @@ fn toggle_breakpoint(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
         }
         Err(e) => panels::show_error(&ui.window, "Cannot set breakpoint", &e.to_string()),
     }
+}
+
+/// Moves the caret to the next breakpoint known by the debugger.
+fn goto_next_breakpoint(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
+    let app_state = state.borrow();
+    let Some(debugger) = app_state.debugger.as_ref() else {
+        panels::set_status(&ui.statusbar, "Start the debugger first");
+        return;
+    };
+    let breakpoints = debugger.breakpoints();
+    drop(app_state);
+    if breakpoints.is_empty() {
+        panels::set_status(&ui.statusbar, "No breakpoints");
+        return;
+    }
+    let current = current_editor(ui, state)
+        .map(|editor| (editor.path.borrow().clone(), editor.cursor_line()))
+        .unwrap_or_default();
+    let next = breakpoints
+        .iter()
+        .find(|bp| (bp.location.file.clone(), bp.location.line) > current)
+        .or_else(|| breakpoints.first());
+    let Some(bp) = next else {
+        return;
+    };
+    if bp.location.file.is_file() {
+        open_file(ui, state, &bp.location.file);
+    }
+    if let Some(editor) = current_editor(ui, state) {
+        editor.goto_line(bp.location.line);
+    }
+    panels::set_status(
+        &ui.statusbar,
+        &format!(
+            "Breakpoint at {}:{}",
+            bp.location.file.display(),
+            bp.location.line
+        ),
+    );
 }
 
 /// Shows a folder chooser that fills `entry`, since GTK4 has no inline
@@ -2226,6 +2480,265 @@ fn adjust_font(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, delta: Option<i16>) {
     panels::set_status(&ui.statusbar, &format!("Font {} pt", cfg.font_size));
 }
 
+/// Opens the counterpart of a C/C++ header/source pair.
+fn swap_header_source(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
+    let Some(editor) = current_editor(ui, state) else {
+        panels::show_info(&ui.window, "No editor", "Open a source file first.");
+        return;
+    };
+    let path = editor.path.borrow().clone();
+    let Some(counterpart) = header_source_counterpart(&path) else {
+        panels::show_info(
+            &ui.window,
+            "No counterpart",
+            "Open a .c/.cpp file or its matching header.",
+        );
+        return;
+    };
+    if !counterpart.is_file() {
+        panels::show_info(
+            &ui.window,
+            "No counterpart",
+            &format!("{} does not exist", counterpart.display()),
+        );
+        return;
+    }
+    open_file(ui, state, &counterpart);
+}
+
+/// Returns the header/source counterpart of a C or C++ file.
+fn header_source_counterpart(path: &Path) -> Option<PathBuf> {
+    let stem = path.file_stem()?.to_string_lossy().to_string();
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let extension = path.extension()?.to_string_lossy().to_lowercase();
+    let candidates: Vec<String> = match extension.as_str() {
+        "c" => vec![format!("{stem}.h"), format!("{stem}.hpp")],
+        "cpp" | "cxx" | "cc" => vec![format!("{stem}.h"), format!("{stem}.hpp")],
+        "h" | "hpp" => vec![format!("{stem}.c"), format!("{stem}.cpp")],
+        _ => Vec::new(),
+    };
+    candidates
+        .into_iter()
+        .map(|name| parent.join(name))
+        .find(|candidate| candidate.is_file())
+}
+
+/// Prints the active editor with GTK's print dialog.
+fn print_active_editor(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
+    let Some(editor) = current_editor(ui, state) else {
+        panels::show_info(&ui.window, "No editor", "Open a source file first.");
+        return;
+    };
+    let compositor = sourceview::PrintCompositor::from_view(&editor.view);
+    let operation = gtk::PrintOperation::new();
+    operation.set_job_name("Dev-C++");
+    let draw_compositor = compositor.clone();
+    operation.connect_draw_page(move |_, context, page| {
+        draw_compositor.draw_page(context, page);
+    });
+    if let Err(error) = operation.run(gtk::PrintOperationAction::PrintDialog, Some(&ui.window)) {
+        panels::show_error(&ui.window, "Cannot print", &error.to_string());
+    }
+}
+
+/// Adds a `TODO` marker at the caret, like Dev-C++'s Add To-Do action.
+fn add_todo_at_cursor(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
+    let Some(editor) = current_editor(ui, state) else {
+        panels::show_info(&ui.window, "No editor", "Open a source file first.");
+        return;
+    };
+    editor.insert_at_cursor("TODO: ");
+    refresh_todo(ui, state);
+    panels::set_status(&ui.statusbar, "To-Do marker added");
+}
+
+/// Shows the About dialog with the real package version.
+fn show_about_dialog(parent: &gtk::ApplicationWindow) {
+    let dialog = gtk::AboutDialog::builder()
+        .transient_for(parent)
+        .modal(true)
+        .program_name("Dev-C++")
+        .version(env!("CARGO_PKG_VERSION"))
+        .comments("A native Linux C/C++ IDE written in Rust, inspired by Embarcadero Dev-C++ 6.x.")
+        .license_type(gtk::License::MitX11)
+        .website("https://github.com/Githab-capibara/Dev-Cpp-Rust")
+        .build();
+    dialog.set_authors(&["Dev-C++ Rust Contributors"]);
+    dialog.present();
+}
+
+/// Opens the project documentation.
+fn show_help_dialog(parent: &gtk::ApplicationWindow) {
+    let url = "https://github.com/Githab-capibara/Dev-Cpp-Rust#readme";
+    let callback_parent = parent.clone();
+    gtk::UriLauncher::new(url).launch(Some(parent), None::<&gio::Cancellable>, move |result| {
+        if result.is_err() {
+            panels::show_info(
+                &callback_parent,
+                "Help",
+                "Documentation: https://github.com/Githab-capibara/Dev-Cpp-Rust#readme",
+            );
+        }
+    });
+}
+
+/// Shows a rotating tip, like Dev-C++'s Tip of the Day.
+fn show_tip_of_the_day(parent: &gtk::ApplicationWindow) {
+    const TIPS: &[&str] = &[
+        "Press F9 to compile, F10 to run and F11 to compile and run.",
+        "Press Ctrl+F11 to toggle full screen.",
+        "Use Ctrl+Shift+A to format the current source file.",
+        "Right-click a project file to open it in the editor.",
+        "Bookmarks and breakpoints are shown in the editor gutter.",
+        "Find in Files searches the whole project, not just the current file.",
+    ];
+    let tip = TIPS
+        .get(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as usize)
+                % TIPS.len(),
+        )
+        .copied()
+        .unwrap_or_default();
+    let dialog = gtk::MessageDialog::builder()
+        .transient_for(parent)
+        .modal(true)
+        .title("Tip of the Day")
+        .text("Tip of the Day")
+        .secondary_text(tip)
+        .build();
+    dialog.add_button("Close", gtk::ResponseType::Close);
+    dialog.present();
+}
+
+/// Shows the formatter options: which formatter to use and its style.
+fn show_format_options_dialog(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
+    let current = state.borrow().config.build.formatter.clone();
+    let dialog = gtk::Window::builder()
+        .title("Formatting options")
+        .transient_for(&ui.window)
+        .modal(true)
+        .default_width(420)
+        .default_height(220)
+        .build();
+    let grid = gtk::Grid::builder()
+        .row_spacing(8)
+        .column_spacing(12)
+        .margin_top(12)
+        .margin_bottom(12)
+        .margin_start(12)
+        .margin_end(12)
+        .build();
+    let formatter = gtk::ComboBoxText::new();
+    for style in devcpp_core::format::FormatStyle::all() {
+        formatter.append_text(style.command());
+    }
+    formatter.set_active(Some(if current.contains("astyle") { 1 } else { 0 }));
+    grid.attach(&gtk::Label::new(Some("Formatter")), 0, 0, 1, 1);
+    grid.attach(&formatter, 1, 0, 1, 1);
+    let cancel = gtk::Button::with_label("Cancel");
+    let apply = gtk::Button::with_label("Apply");
+    let buttons = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(8)
+        .halign(gtk::Align::End)
+        .margin_top(8)
+        .margin_bottom(8)
+        .margin_start(8)
+        .margin_end(8)
+        .build();
+    buttons.append(&cancel);
+    buttons.append(&apply);
+    let root = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .build();
+    root.append(&grid);
+    root.append(&buttons);
+    dialog.set_child(Some(&root));
+
+    let dialog_cancel = dialog.clone();
+    cancel.connect_clicked(move |_| dialog_cancel.close());
+    let state_apply = state.clone();
+    let ui_apply = ui.clone();
+    let dialog_apply = dialog.clone();
+    apply.connect_clicked(move |_| {
+        let selected = formatter.active().unwrap_or(0);
+        let command = devcpp_core::format::FormatStyle::all()
+            .get(selected as usize)
+            .map_or("astyle", |style| style.command());
+        state_apply.borrow_mut().config.build.formatter = command.to_string();
+        if let Err(e) = state_apply.borrow().config.save() {
+            panels::show_error(&ui_apply.window, "Cannot save settings", &e.to_string());
+        }
+        dialog_apply.close();
+    });
+    dialog.present();
+}
+
+/// Switches to the next or previous editor tab.
+fn switch_editor_tab(ui: &Rc<Ui>, forward: bool) {
+    let pages = ui.notebook.n_pages();
+    if pages == 0 {
+        return;
+    }
+    let current = ui.notebook.current_page().unwrap_or(0) as i32;
+    let next = if forward {
+        (current + 1) % pages as i32
+    } else {
+        (current - 1).rem_euclid(pages as i32)
+    };
+    ui.notebook.set_current_page(Some(next as u32));
+}
+
+/// Lists the open editor tabs, like Dev-C++'s Window List dialog.
+fn show_window_list(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
+    let editors = state.borrow().editors.clone();
+    let dialog = gtk::Window::builder()
+        .title("Window list")
+        .transient_for(&ui.window)
+        .modal(true)
+        .default_width(420)
+        .default_height(320)
+        .build();
+    let list = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::Single)
+        .build();
+    for (index, editor) in editors.iter().enumerate() {
+        let path = editor.path.borrow().clone();
+        let label = if path.as_os_str().is_empty() {
+            "untitled".to_string()
+        } else {
+            path.display().to_string()
+        };
+        list.append(&gtk::Label::new(Some(&label)));
+        let _ = index;
+    }
+    let scroll = gtk::ScrolledWindow::builder()
+        .hexpand(true)
+        .vexpand(true)
+        .child(&list)
+        .build();
+    let root = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .margin_top(8)
+        .margin_bottom(8)
+        .margin_start(8)
+        .margin_end(8)
+        .build();
+    root.append(&scroll);
+    dialog.set_child(Some(&root));
+
+    let dialog_select = dialog.clone();
+    let ui_select = ui.clone();
+    list.connect_row_activated(move |_, row| {
+        let index = row.index() as u32;
+        ui_select.notebook.set_current_page(Some(index));
+        dialog_select.close();
+    });
+    dialog.present();
+}
+
 /// Runs a registered external tool against the current project and editor.
 ///
 /// Output goes to the Compiler Output panel, like Dev-C++ pipes the tool
@@ -2414,6 +2927,7 @@ fn show_tool_configurator(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
         }
         refresh_remove(&state_remove.borrow().config.tools);
         // The Tools menu lists the config, so it is rebuilt after a change.
+        sync_tool_actions(&ui_remove, &state_remove);
         install_menu(&ui_remove, &state_remove);
     });
 
@@ -2517,6 +3031,7 @@ fn show_tool_editor(
                 }
             }
             refresh(&state_save.borrow().config.tools);
+            sync_tool_actions(&ui_save, &state_save);
             install_menu(&ui_save, &state_save);
             parent_rebuild.present();
         }
@@ -2548,7 +3063,7 @@ fn show_tools(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
 fn show_context_menu(ui: &Rc<Ui>, x: f64, y: f64) {
     let menu = gio::Menu::new();
     menu.append(Some("Compile"), Some("win.build"));
-    menu.append(Some("Compile and Run"), Some("win.run"));
+    menu.append(Some("Compile and Run"), Some("win.compile-run"));
     menu.append(Some("Rebuild All"), Some("win.rebuild"));
     menu.append(Some("Clean"), Some("win.clean"));
     menu.append(Some("Syntax Check"), Some("win.check"));
@@ -2704,11 +3219,10 @@ fn relative_to(path: &Path, project_file: &Path) -> String {
         .to_string()
 }
 
-/// Dev-C++'s Editor Options, reduced to the settings this editor honours.
+/// Dev-C++'s Editor Options.
 ///
-/// The original has 11 tabs of behaviour we do not model; a toggle nothing
-/// reads is worse than a missing one, so every checkbox here maps to a
-/// field `Editor::apply_editor_config` consumes.
+/// Every control here maps to a field consumed by
+/// `Editor::apply_editor_config` or by the save/autosave path.
 fn show_editor_config_dialog(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     let cfg = state.borrow().config.editor.clone();
     let dialog = gtk::Window::builder()
@@ -2743,8 +3257,34 @@ fn show_editor_config_dialog(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     autosave.set_value(cfg.autosave_interval as f64);
     let margin_column = gtk::SpinButton::with_range(0.0, 500.0, 1.0);
     margin_column.set_value(cfg.right_margin_position as f64);
+    let font_family = gtk::Entry::builder().text(&cfg.font_family).build();
+    let font_size = gtk::SpinButton::with_range(6.0, 48.0, 1.0);
+    font_size.set_value(f64::from(cfg.font_size));
+    let tab_width = gtk::SpinButton::with_range(1.0, 16.0, 1.0);
+    tab_width.set_value(f64::from(cfg.tab_width));
+    let indent_width = gtk::SpinButton::with_range(1.0, 16.0, 1.0);
+    indent_width.set_value(f64::from(cfg.indent_width));
+    let current_line = gtk::CheckButton::with_label("Highlight current line");
+    current_line.set_active(cfg.highlight_current_line);
+    let auto_indent = gtk::CheckButton::with_label("Auto indent");
+    auto_indent.set_active(cfg.auto_indent);
+    let backups = gtk::CheckButton::with_label("Keep backups on save");
+    backups.set_active(cfg.backup_enabled);
+    let backup_count = gtk::SpinButton::with_range(0.0, 20.0, 1.0);
+    backup_count.set_value(f64::from(cfg.backup_count));
     for (row, w) in [
-        &tab, &wrap, &ws, &numbers, &auto, &margin, &smart, &braces, &trim,
+        &tab,
+        &wrap,
+        &ws,
+        &numbers,
+        &auto,
+        &margin,
+        &smart,
+        &braces,
+        &trim,
+        &current_line,
+        &auto_indent,
+        &backups,
     ]
     .iter()
     .enumerate()
@@ -2763,6 +3303,16 @@ fn show_editor_config_dialog(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     grid.attach(&autosave, 2, 4, 1, 1);
     grid.attach(&gtk::Label::new(Some("Right margin column =")), 1, 5, 1, 1);
     grid.attach(&margin_column, 2, 5, 1, 1);
+    grid.attach(&gtk::Label::new(Some("Font family =")), 1, 11, 1, 1);
+    grid.attach(&font_family, 2, 11, 1, 1);
+    grid.attach(&gtk::Label::new(Some("Font size (pt) =")), 1, 12, 1, 1);
+    grid.attach(&font_size, 2, 12, 1, 1);
+    grid.attach(&gtk::Label::new(Some("Tab width =")), 1, 13, 1, 1);
+    grid.attach(&tab_width, 2, 13, 1, 1);
+    grid.attach(&gtk::Label::new(Some("Indent width =")), 1, 14, 1, 1);
+    grid.attach(&indent_width, 2, 14, 1, 1);
+    grid.attach(&gtk::Label::new(Some("Backup count =")), 1, 15, 1, 1);
+    grid.attach(&backup_count, 2, 15, 1, 1);
 
     let buttons = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
@@ -2802,6 +3352,14 @@ fn show_editor_config_dialog(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
         config.editor.trailing_ws_trim = trim.is_active();
         config.editor.autosave_interval = autosave.value() as u16;
         config.editor.right_margin_position = margin_column.value() as u16;
+        config.editor.font_family = font_family.text().to_string();
+        config.editor.font_size = font_size.value() as u16;
+        config.editor.tab_width = tab_width.value() as u16;
+        config.editor.indent_width = indent_width.value() as u16;
+        config.editor.highlight_current_line = current_line.is_active();
+        config.editor.auto_indent = auto_indent.is_active();
+        config.editor.backup_enabled = backups.is_active();
+        config.editor.backup_count = backup_count.value() as u8;
         weak.destroy();
         state_save
             .borrow_mut()
@@ -2873,14 +3431,8 @@ fn show_find_in_files(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
         .build();
     let case = gtk::CheckButton::with_label("Match case");
     let whole = gtk::CheckButton::with_label("Whole words only");
-    let results = gtk::ListBox::builder().build();
     let status = gtk::Label::new(None);
     status.set_xalign(0.0);
-    let scroll = gtk::ScrolledWindow::builder()
-        .hexpand(true)
-        .vexpand(true)
-        .child(&results)
-        .build();
     let bar = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(6)
@@ -2892,7 +3444,6 @@ fn show_find_in_files(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     bar.append(&entry);
     bar.append(&case);
     bar.append(&whole);
-    bar.append(&scroll);
     bar.append(&status);
     dialog.set_child(Some(&bar));
 
@@ -2913,17 +3464,15 @@ fn show_find_in_files(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
             .join(path)
     }
 
-    let results_run = results.clone();
-    let status_run = status.clone();
+    let ui_run = Rc::clone(ui);
     let files_run = project_files.clone();
     let entry_run = entry.clone();
     let case_run = case.clone();
     let whole_run = whole.clone();
+    let status_run = status.clone();
     let run = move || {
-        while let Some(child) = results_run.first_child() {
-            results_run.remove(&child);
-        }
         let needle = entry_run.text().to_string();
+        let mut hits: Vec<(std::path::PathBuf, u32, String)> = Vec::new();
         if needle.is_empty() {
             status_run.set_text("");
             return;
@@ -2939,24 +3488,22 @@ fn show_find_in_files(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
             };
             for hit in devcpp_core::search::find_all(&text, &needle, &options) {
                 total += 1;
-                let row = gtk::ListBoxRow::new();
-                row.set_child(Some(&gtk::Label::new(Some(&format!(
-                    "{}:{} {}",
-                    file.display(),
-                    hit.line + 1,
-                    hit.text.trim()
-                )))));
-                // The name carries the target as `path:line:column`, so the
-                // click handler needs no parallel vector to mirror it.
-                row.set_widget_name(&format!(
-                    "{}:{}:{}",
-                    file.display(),
-                    hit.line + 1,
-                    hit.column
+                hits.push((
+                    file.clone(),
+                    (hit.line + 1) as u32,
+                    hit.text.trim().to_string(),
                 ));
-                results_run.append(&row);
             }
         }
+        // Mirror the hits into the bottom "Find results" panel so a click
+        // there jumps to the hit too.
+        ui_run.find_results_panel.set_results(&hits);
+        let page = ui_run
+            .bottom_notebook
+            .page(&ui_run.find_results_panel.widget);
+        ui_run
+            .bottom_notebook
+            .set_current_page(Some(page.position() as u32));
         status_run.set_text(&format!("{total} hit(s) in {} file(s)", files_run.len()));
     };
 
@@ -2967,39 +3514,69 @@ fn show_find_in_files(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     search.connect_clicked(move |_| run_click());
     bar.append(&search);
 
-    let ui_go = ui.clone();
-    let state_go = state.clone();
-    let dialog_go = dialog.clone();
-    results.connect_row_activated(move |_list, row| {
-        let target = row.widget_name().to_string();
-        let mut parts = target.rsplitn(3, ':');
-        let Some(column) = parts.next() else {
-            return;
-        };
-        let Some(line) = parts.next() else {
-            return;
-        };
-        let Some(path) = parts.next() else {
-            return;
-        };
-        let Ok(line) = line.parse::<u32>() else {
-            return;
-        };
-        let column = column.parse::<u32>().unwrap_or(1);
-        open_file(&ui_go, &state_go, std::path::Path::new(path));
-        if let Some(editor) = current_editor(&ui_go, &state_go) {
-            editor.goto_line(line);
-            editor.goto_column(line, column);
-        }
-        dialog_go.close();
-    });
-
     dialog.present();
 }
 
 /// "Go to function" (Dev-C++ Search → Goto function): a filterable list of
 /// every function and class of the indexed project, jumping to the chosen
 /// symbol's line. Unlike the original it searches the whole project, because
+/// Asks for a line number and moves the active editor there.
+fn show_goto_line_dialog(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
+    let Some(editor) = current_editor(ui, state) else {
+        panels::show_info(&ui.window, "No editor", "Open a source file first.");
+        return;
+    };
+    let dialog = gtk::Window::builder()
+        .title("Go to line")
+        .transient_for(&ui.window)
+        .modal(true)
+        .default_width(320)
+        .default_height(140)
+        .build();
+    let entry = gtk::Entry::builder()
+        .placeholder_text("Line number")
+        .activates_default(true)
+        .build();
+    entry.set_text(&editor.cursor_line().to_string());
+    let cancel = gtk::Button::with_label("Cancel");
+    let go = gtk::Button::with_label("Go");
+    let buttons = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(8)
+        .halign(gtk::Align::End)
+        .margin_top(8)
+        .margin_bottom(8)
+        .margin_start(8)
+        .margin_end(8)
+        .build();
+    buttons.append(&cancel);
+    buttons.append(&go);
+    let root = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(8)
+        .margin_top(8)
+        .margin_bottom(8)
+        .margin_start(8)
+        .margin_end(8)
+        .build();
+    root.append(&entry);
+    root.append(&buttons);
+    dialog.set_child(Some(&root));
+
+    let dialog_cancel = dialog.clone();
+    cancel.connect_clicked(move |_| dialog_cancel.close());
+    let editor_go = editor.clone();
+    let dialog_go = dialog.clone();
+    go.connect_clicked(move |_| {
+        let Ok(line) = entry.text().parse::<u32>() else {
+            return;
+        };
+        editor_go.goto_line(line);
+        dialog_go.close();
+    });
+    dialog.present();
+}
+
 /// the index is cheap to keep and scanning the disk per keystroke is not.
 fn show_goto_function_dialog(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     // Cloned into owned data: the symbol index outlives the dialog only as a

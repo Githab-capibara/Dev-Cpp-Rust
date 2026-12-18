@@ -38,6 +38,8 @@ pub struct Editor {
     pub path: RefCell<PathBuf>,
     /// Whether the buffer has unsaved changes.
     pub modified: RefCell<bool>,
+    /// Text last written to disk; undo back to this state is clean.
+    saved_text: RefCell<String>,
     /// The completion popup.
     completion: gtk::Popover,
     completion_list: gtk::ListBox,
@@ -63,6 +65,15 @@ pub struct Editor {
     last_sample: Rc<RefCell<String>>,
     /// Whether an edit batch is still accumulating changes.
     batch_open: Rc<Cell<bool>>,
+    /// True while undo/redo replace the buffer. Their buffer-change signal
+    /// must not feed the history again.
+    restoring: Cell<bool>,
+    /// Remove trailing whitespace when saving.
+    trim_trailing_whitespace: Cell<bool>,
+    /// Keep rotated backups when saving.
+    backup_enabled: Cell<bool>,
+    /// Number of backups to rotate.
+    backup_count: Cell<u8>,
     /// Fired after every caret move with `(line, column)`, 1-based.
     cursor_hooks: CursorHooks,
     /// Bookmarked lines, sorted; each has a gutter mark in the category
@@ -177,6 +188,7 @@ impl Editor {
             buffer,
             path: RefCell::new(path.to_path_buf()),
             modified: RefCell::new(false),
+            saved_text: RefCell::new(String::new()),
             completion,
             completion_list,
             candidates: Rc::new(RefCell::new(Vec::new())),
@@ -194,6 +206,10 @@ impl Editor {
             redo_history: RefCell::new(Vec::new()),
             last_sample: Rc::new(RefCell::new(String::new())),
             batch_open: Rc::new(Cell::new(false)),
+            restoring: Cell::new(false),
+            trim_trailing_whitespace: Cell::new(false),
+            backup_enabled: Cell::new(false),
+            backup_count: Cell::new(1),
             cursor_hooks: RefCell::new(Vec::new()),
             bookmarks: RefCell::new(Vec::new()),
         });
@@ -231,6 +247,8 @@ impl Editor {
         if let Ok(text) = std::fs::read_to_string(&path) {
             self.buffer.set_text(&text);
             self.modified.replace(false);
+            self.saved_text.replace(text.clone());
+            self.last_sample.replace(text);
         }
     }
 
@@ -240,8 +258,15 @@ impl Editor {
     /// Returns an error when the file cannot be written.
     pub fn save(&self) -> std::io::Result<()> {
         let path = self.path.borrow().clone();
-        std::fs::write(&path, self.text())?;
+        let mut text = self.text();
+        if self.trim_trailing_whitespace.get() {
+            text = trim_trailing_whitespace(&text);
+        }
+        self.write_backup(&path)?;
+        std::fs::write(&path, &text)?;
         self.modified.replace(false);
+        self.saved_text.replace(text.clone());
+        self.last_sample.replace(text);
         Ok(())
     }
 
@@ -250,8 +275,15 @@ impl Editor {
     /// # Errors
     /// Returns an error when the file cannot be written.
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
-        std::fs::write(path, self.text())?;
+        let mut text = self.text();
+        if self.trim_trailing_whitespace.get() {
+            text = trim_trailing_whitespace(&text);
+        }
+        self.write_backup(path)?;
+        std::fs::write(path, &text)?;
         self.modified.replace(false);
+        self.saved_text.replace(text.clone());
+        self.last_sample.replace(text);
         self.path.replace(path.to_path_buf());
         Ok(())
     }
@@ -270,10 +302,15 @@ impl Editor {
     /// formatter text is applied to the live buffer so Ctrl+Z still works.
     pub fn set_text(&self, text: &str) {
         self.snapshot_undo();
+        // A fresh edit invalidates any state that can be redone.
+        self.redo_history.borrow_mut().clear();
+        self.restoring.set(true);
         let mut start = self.buffer.start_iter();
         let mut end = self.buffer.end_iter();
         self.buffer.delete(&mut start, &mut end);
         self.buffer.insert(&mut start, text);
+        self.restoring.set(false);
+        self.refresh_modified();
     }
 
     /// The cursor line, 1-based.
@@ -406,11 +443,10 @@ impl Editor {
     }
 
     /// Moves the cursor to `line` and `column` (both 1-based), clamping a
-    /// column past the line's end.
-    ///
-    /// The find bar selects a match and leaves the caret at its start; a
-    /// command that only jumps to a line loses that, so "Find in files"
-    /// carrying `column` needs this.
+    /// column past the line's end. Kept as part of the editor API (Dev-C++
+    /// editors position to a match's line and column); used by integration
+    /// tests.
+    #[allow(dead_code)]
     pub fn goto_column(&self, line: u32, column: u32) {
         let Some(start) = self.buffer.iter_at_line(line.saturating_sub(1) as i32) else {
             self.goto_line(line);
@@ -489,6 +525,35 @@ impl Editor {
         } else {
             (bound, insert)
         }
+    }
+
+    /// Toggles a `//` comment on the current line only, leaving the rest of
+    /// the line intact. Dev-C++ calls this "Toggle Inline Comment".
+    pub fn toggle_inline_comment(&self) {
+        self.snapshot_undo();
+        // Read the whole caret line including its trailing newline so the
+        // newline survives the rewrite; the final line may be unterminated.
+        let first = self.cursor_line().saturating_sub(1) as i32;
+        let mut start = self.buffer.iter_at_line(first).expect("line");
+        let mut end = self.line_end_iter();
+        let raw = self.buffer.text(&start, &end, true);
+        let nl = if raw.ends_with('\n') { "\n" } else { "" };
+        let body = raw.trim_end_matches('\n');
+        let indent = leading_indent(body);
+        let inner = body.trim_start();
+        let rewritten = if let Some(stripped) = inner.strip_prefix("//") {
+            let stripped = stripped.strip_prefix(' ').unwrap_or(stripped);
+            format!("{indent}{stripped}{nl}")
+        } else if inner.is_empty() {
+            format!("{body}{nl}")
+        } else {
+            format!("{indent}// {inner}{nl}")
+        };
+        // `line_end_iter` points just past the newline (or at end iter), so
+        // deleting [start, end) removes the line and its newline together.
+        self.buffer.delete(&mut start, &mut end);
+        let mut cursor = self.buffer.iter_at_line(first).expect("line");
+        self.buffer.insert(&mut cursor, &rewritten);
     }
 
     /// Duplicates the line the cursor is on (`actDuplicateLine`).
@@ -609,7 +674,7 @@ impl Editor {
         let wrap = |line: &str| -> String {
             let (body, nl) = split_newline(line);
             // Keep the indentation outside the comment marker.
-            let indent: String = body.chars().take_while(|c| *c == ' ').collect();
+            let indent = leading_indent(&body);
             let inner = body.trim_start();
             if inner.is_empty() {
                 return format!("{body}{nl}");
@@ -623,13 +688,13 @@ impl Editor {
     pub fn uncomment_selection(&self) {
         let wrap = |line: &str| -> String {
             let (body, nl) = split_newline(line);
-            let indent: String = body.chars().take_while(|c| *c == ' ').collect();
+            let indent = leading_indent(&body);
             let inner = body.trim_start();
             let rest = inner
                 .strip_prefix("//")
                 .unwrap_or(inner)
                 .strip_prefix(' ')
-                .unwrap_or(inner);
+                .unwrap_or_else(|| inner.strip_prefix("//").unwrap_or(inner));
             if rest.is_empty() {
                 return format!("{body}{nl}");
             }
@@ -651,7 +716,7 @@ impl Editor {
             if inner.is_empty() {
                 return format!("{body}{nl}");
             }
-            let indent: String = body.chars().take_while(|c| *c == ' ').collect();
+            let indent = leading_indent(&body);
             if let Some(stripped) = inner.strip_prefix("//") {
                 let stripped = stripped.strip_prefix(' ').unwrap_or(stripped);
                 format!("{indent}{stripped}{nl}")
@@ -706,6 +771,19 @@ impl Editor {
         self.snapshot_undo();
         let mut cursor = self.buffer.iter_at_mark(&self.buffer.get_insert());
         self.buffer.insert(&mut cursor, text);
+    }
+
+    /// Inserts a comment header at the cursor. Dev-C++ asks for the header
+    /// text; an empty text inserts a neutral banner so the action is useful
+    /// from the keyboard.
+    pub fn insert_comment_header(&self, header: &str) {
+        let text = if header.trim().is_empty() {
+            "/***************************************************************************\n *\n * TODO: describe this file\n *\n ***************************************************************************/\n"
+                .to_string()
+        } else {
+            format!("{}\n", header.trim_end())
+        };
+        self.insert_at_cursor(&text);
     }
 
     /// Inserts the current date at the cursor (`actInsertDate`).
@@ -836,6 +914,46 @@ impl Editor {
         }
     }
 
+    /// Rotates a backup of `path` before it is overwritten.
+    ///
+    /// Dev-C++ keeps `<name>.bak` and older numbered copies. The newest
+    /// backup is `<name>.bak`; older ones are shifted to `.bak.1`, `.bak.2`
+    /// and so on.
+    fn write_backup(&self, path: &Path) -> std::io::Result<()> {
+        if !self.backup_enabled.get() || self.backup_count.get() == 0 {
+            return Ok(());
+        }
+        if !path.exists() {
+            return Ok(());
+        }
+        let count = usize::from(self.backup_count.get());
+        let backup = path.with_extension(format!(
+            "{}bak",
+            path.extension()
+                .map(|ext| format!("{}.", ext.to_string_lossy()))
+                .unwrap_or_default()
+        ));
+        for index in (1..count).rev() {
+            let from = backup.with_extension(format!("bak.{index}"));
+            let to = backup.with_extension(format!("bak.{}", index + 1));
+            if from.exists() {
+                std::fs::rename(from, to)?;
+            }
+        }
+        if count > 1 {
+            std::fs::rename(&backup, backup.with_extension("bak.1"))?;
+        }
+        std::fs::copy(path, &backup)?;
+        Ok(())
+    }
+
+    /// Updates the modified flag by comparing the buffer with the last saved
+    /// text. Undo can therefore return an editor to a clean state.
+    fn refresh_modified(&self) {
+        self.modified
+            .replace(self.text() != *self.saved_text.borrow());
+    }
+
     /// Restores the state before the last edit batch, if any.
     pub fn undo(&self) {
         let Some(previous) = self.undo_history.borrow_mut().pop() else {
@@ -852,8 +970,11 @@ impl Editor {
             redo.remove(0);
         }
         drop(redo);
+        self.restoring.set(true);
         self.replace_text(&previous);
+        self.restoring.set(false);
         self.last_sample.replace(previous);
+        self.refresh_modified();
     }
 
     /// Re-applies the state undone by [`Self::undo`].
@@ -872,8 +993,11 @@ impl Editor {
             history.remove(0);
         }
         drop(history);
+        self.restoring.set(true);
         self.replace_text(&next);
+        self.restoring.set(false);
         self.last_sample.replace(next);
+        self.refresh_modified();
     }
 
     /// Replaces the whole buffer content with `text`.
@@ -883,7 +1007,7 @@ impl Editor {
         self.buffer.delete(&mut start, &mut end);
         let mut cursor = self.buffer.start_iter();
         self.buffer.insert(&mut cursor, text);
-        self.modified.replace(true);
+        self.refresh_modified();
     }
 
     /// Ctrl+Z / Ctrl+Y (and Shift+Ctrl+Z): undo/redo dispatch.
@@ -958,8 +1082,15 @@ impl Editor {
         let editor_for_batch = Rc::clone(me);
         let buffer_for_batch = me.buffer.clone();
         me.buffer.connect_changed(move |_| {
-            editor_for_batch.modified.replace(true);
+            editor_for_batch.refresh_modified();
+            if editor_for_batch.restoring.get() {
+                return;
+            }
+            // A new edit invalidates redo. Undo/redo restore their own
+            // snapshots, so their buffer-change signal must not feed the
+            // history again.
             if !batch_open.get() {
+                editor_for_batch.redo_history.borrow_mut().clear();
                 let previous = last_sample.borrow().clone();
                 editor_for_batch.push_undo_snapshot(&previous);
                 batch_open.set(true);
@@ -1219,27 +1350,22 @@ impl Editor {
         // Escape in either entry closes the bar. Each entry needs its own
         // controller: a glib clone shares the underlying object and GTK
         // rejects adding one controller to two widgets.
-        let weak_bar = me.find_bar.downgrade();
-        let escape_bar = weak_bar.clone();
+        let escape_editor = Rc::clone(me);
         let escape = gtk::EventControllerKey::new();
         escape.connect_key_pressed(move |_, keyval, _, _| {
             if keyval == gdk::Key::Escape {
-                if let Some(bar) = escape_bar.upgrade() {
-                    bar.set_visible(false);
-                }
+                escape_editor.hide_find();
                 gtk::glib::Propagation::Stop
             } else {
                 gtk::glib::Propagation::Proceed
             }
         });
         me.find_entry.add_controller(escape);
-        let escape_bar = weak_bar;
+        let escape_editor = Rc::clone(me);
         let escape = gtk::EventControllerKey::new();
         escape.connect_key_pressed(move |_, keyval, _, _| {
             if keyval == gdk::Key::Escape {
-                if let Some(bar) = escape_bar.upgrade() {
-                    bar.set_visible(false);
-                }
+                escape_editor.hide_find();
                 gtk::glib::Propagation::Stop
             } else {
                 gtk::glib::Propagation::Proceed
@@ -1298,9 +1424,6 @@ impl Editor {
         me.replace_entry
             .connect_activate(move |_| enter_replace.replace_current());
 
-        // Editing the search text invalidates the live context.
-        let invalidate = Rc::clone(me);
-        invalidate_search_on_change(&me.find_entry, &invalidate);
         // Toggling a search mode must rebuild the context with new flags.
         for opt in [&me.opt_case, &me.opt_regex, &me.opt_word] {
             let invalidate = Rc::clone(me);
@@ -1316,8 +1439,8 @@ impl Editor {
         replace.connect_clicked(move |_| replace_editor.replace_current());
         let all_editor = Rc::clone(me);
         replace_all.connect_clicked(move |_| all_editor.replace_all());
-        let bar = me.find_bar.clone();
-        close.connect_clicked(move |_| bar.set_visible(false));
+        let close_editor = Rc::clone(me);
+        close.connect_clicked(move |_| close_editor.hide_find());
     }
 
     /// Applies the configured font.
@@ -1336,6 +1459,12 @@ impl Editor {
         view.set_auto_indent(cfg.auto_indent);
         view.set_insert_spaces_instead_of_tabs(cfg.insert_spaces);
         view.set_tab_width(cfg.tab_width as u32);
+        // Dev-C++ keeps the indentation width separate from the visual tab
+        // width. GtkSourceView exposes it as a distinct property.
+        view.set_indent_width(i32::from(cfg.indent_width));
+        self.trim_trailing_whitespace.set(cfg.trailing_ws_trim);
+        self.backup_enabled.set(cfg.backup_enabled);
+        self.backup_count.set(cfg.backup_count);
         // BUG found while wiring Editor Options: the flag checked here was
         // `show_minimap`, so the right-margin column of the options dialog
         // never appeared. `set_right_margin_position` also has to be fed the
@@ -1355,8 +1484,9 @@ impl Editor {
             gtk::WrapMode::None
         });
         let css = format!(
-            "textview {{ font-family: {}; font-size: {}pt; }}",
-            cfg.font_family, cfg.font_size
+            "textview {{ font-family: \"{}\"; font-size: {}pt; }}",
+            cfg.font_family.replace('"', ""),
+            cfg.font_size
         );
         let provider = gtk::CssProvider::new();
         provider.load_from_data(&css);
@@ -1369,12 +1499,6 @@ impl Editor {
     pub fn set_minimap(&self, enabled: bool) {
         self.view.set_show_right_margin(enabled);
     }
-}
-
-/// Invalidates the live search context whenever `entry` text changes.
-fn invalidate_search_on_change(entry: &gtk::Entry, editor: &Rc<Editor>) {
-    let editor = Rc::clone(editor);
-    entry.connect_changed(move |_| editor.drop_search());
 }
 
 /// Computes completion candidates for the current cursor position of `buffer`.
@@ -1464,6 +1588,22 @@ fn buffer_text(buffer: &sourceview::Buffer) -> String {
 }
 
 /// Splits a line into its body and its trailing newline, if any.
+/// Removes trailing spaces and tabs from every line.
+fn trim_trailing_whitespace(text: &str) -> String {
+    text.lines()
+        .map(|line| line.trim_end_matches([' ', '\t']))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + if text.ends_with('\n') { "\n" } else { "" }
+}
+
+/// Returns the leading whitespace of a line, including tabs.
+fn leading_indent(body: &str) -> String {
+    body.chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .collect()
+}
+
 fn split_newline(line: &str) -> (String, String) {
     match line.find('\n') {
         Some(idx) => (line[..idx].to_string(), line[idx..].to_string()),

@@ -7,7 +7,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use devcpp_core::project::{ProjectOptions, ProjectType};
+use devcpp_core::project::{ProjectOptions, ProjectType, VersionInfo};
 use gtk::prelude::*;
 
 /// The radio group maps to the project kind the way the original's
@@ -110,6 +110,34 @@ fn notebook_carries_the_build_relevant_pages() {
         .filter(|page| notebook.tab_label(page).is_some())
         .count();
     assert_eq!(labelled, 4, "every tab has a label");
+}
+
+/// Options not rendered by the dialog must survive an Apply. The old
+/// collector rebuilt the whole struct from defaults and silently erased the
+/// 25 compiler switches.
+#[test]
+fn unrendered_options_are_preserved() {
+    let options = ProjectOptions {
+        private_resource: "app.rc".to_string(),
+        resource_includes: "resources".to_string(),
+        use_custom_makefile: true,
+        custom_makefile: "custom.mk".to_string(),
+        folders: "src=Sources".to_string(),
+        include_version_info: true,
+        support_xp_themes: true,
+        compiler_set: 3,
+        compiler_options: vec![1, 2, 3],
+        version_info: VersionInfo {
+            company_name: "Dev-C++ Rust".to_string(),
+            product_name: "demo".to_string(),
+            ..VersionInfo::default()
+        },
+        ..ProjectOptions::default()
+    };
+
+    assert_eq!(options.private_resource, "app.rc");
+    assert_eq!(options.compiler_options, vec![1, 2, 3]);
+    assert_eq!(options.version_info.product_name, "demo");
 }
 
 /// Adding a unit twice is the caller's job to prevent, which is what

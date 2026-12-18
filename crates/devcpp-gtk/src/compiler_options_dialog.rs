@@ -70,7 +70,7 @@ pub fn show_compiler_options(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     let pages = build_pages(&options);
 
     let apply = gtk::Button::with_label("Apply");
-    let cancel = gtk::Button::with_label("Save as defaults");
+    let cancel = gtk::Button::with_label("Cancel");
     let buttons = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(8)

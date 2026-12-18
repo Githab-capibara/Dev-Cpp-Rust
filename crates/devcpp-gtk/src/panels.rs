@@ -156,8 +156,20 @@ impl OutputPanel {
 
     /// The diagnostic at `index`, if any.
     #[must_use]
+    #[allow(dead_code, reason = "kept for diagnostic-panel consumers")]
     pub fn diagnostic(&self, index: usize) -> Option<Diagnostic> {
         self.diagnostics.borrow().get(index).map(|(_, d)| d.clone())
+    }
+
+    /// The first error reported by the build. Warnings and notes do not
+    /// count: "Jump to error" must never land on a warning.
+    #[must_use]
+    pub fn first_error(&self) -> Option<Diagnostic> {
+        self.diagnostics
+            .borrow()
+            .iter()
+            .find(|(_, diagnostic)| diagnostic.severity == Severity::Error)
+            .map(|(_, diagnostic)| diagnostic.clone())
     }
 
     /// The diagnostic that starts on `line`, if any.
@@ -408,6 +420,76 @@ impl ClassPanel {
 }
 
 impl Default for ClassPanel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The Find results panel (Dev-C++ Search → Find in Files results).
+pub struct FindResultsPanel {
+    /// The scrolled tree view.
+    pub widget: gtk::ScrolledWindow,
+    /// The tree view.
+    pub view: gtk::TreeView,
+    /// Columns: file, line, text.
+    pub store: gtk::ListStore,
+    /// The hit targets, in the order the rows show them.
+    pub hits: RefCell<Vec<(PathBuf, u32)>>,
+}
+
+impl FindResultsPanel {
+    /// Creates an empty panel.
+    #[must_use]
+    pub fn new() -> Self {
+        let store = gtk::ListStore::new(&[
+            glib::GString::static_type(),
+            glib::GString::static_type(),
+            glib::GString::static_type(),
+        ]);
+        let view = gtk::TreeView::with_model(&store);
+        add_text_column(&view, "File", 0);
+        add_text_column(&view, "Line", 1);
+        add_text_column(&view, "Text", 2);
+
+        let widget = gtk::ScrolledWindow::builder()
+            .hexpand(true)
+            .vexpand(true)
+            .child(&view)
+            .build();
+        Self {
+            widget,
+            view,
+            store,
+            hits: RefCell::new(Vec::new()),
+        }
+    }
+
+    /// Replaces the results with `hits`.
+    pub fn set_results(&self, hits: &[(PathBuf, u32, String)]) {
+        self.store.clear();
+        self.hits.borrow_mut().clear();
+        for (path, line, text) in hits {
+            let row = self.store.append();
+            self.store.set(
+                &row,
+                &[
+                    (0, &path.display().to_string()),
+                    (1, &line.to_string()),
+                    (2, text),
+                ],
+            );
+            self.hits.borrow_mut().push((path.clone(), *line));
+        }
+    }
+
+    /// The target of row `index`, if any.
+    #[must_use]
+    pub fn target(&self, index: usize) -> Option<(PathBuf, u32)> {
+        self.hits.borrow().get(index).cloned()
+    }
+}
+
+impl Default for FindResultsPanel {
     fn default() -> Self {
         Self::new()
     }

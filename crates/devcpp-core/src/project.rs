@@ -486,6 +486,7 @@ impl Project {
     pub fn directory(&self) -> PathBuf {
         self.file_name
             .parent()
+            .filter(|p| !p.as_os_str().is_empty())
             .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
     }
 

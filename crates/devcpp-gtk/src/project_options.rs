@@ -90,6 +90,9 @@ pub fn show_project_options(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
 #[derive(Clone)]
 struct Pages {
     notebook: gtk::Notebook,
+    /// Options that the dialog does not edit. They are copied back verbatim
+    /// so Apply cannot erase compiler switches, folders or version data.
+    preserved: ProjectOptions,
     gui: gtk::CheckButton,
     static_lib: gtk::CheckButton,
     dynamic_lib: gtk::CheckButton,
@@ -137,7 +140,16 @@ impl Pages {
             override_output_name: self.override_output_name.text().to_string(),
             host_application: self.host_application.text().to_string(),
             cmd_line_args: self.cmd_line_args.text().to_string(),
-            ..ProjectOptions::default()
+            private_resource: self.preserved.private_resource.clone(),
+            resource_includes: self.preserved.resource_includes.clone(),
+            use_custom_makefile: self.preserved.use_custom_makefile,
+            custom_makefile: self.preserved.custom_makefile.clone(),
+            folders: self.preserved.folders.clone(),
+            include_version_info: self.preserved.include_version_info,
+            support_xp_themes: self.preserved.support_xp_themes,
+            compiler_set: self.preserved.compiler_set,
+            compiler_options: self.preserved.compiler_options.clone(),
+            version_info: self.preserved.version_info.clone(),
         }
     }
 }
@@ -167,6 +179,9 @@ fn build_pages(options: &ProjectOptions) -> Pages {
 
     // --- General -----------------------------------------------------------
     let general = grid();
+    // GTK4 has no RadioButton widget. A group of CheckButtons with a shared
+    // group leader provides the same mutually-exclusive behaviour; the
+    // leader acts as the Console option.
     let console = gtk::CheckButton::with_label("Console");
     let gui = gtk::CheckButton::with_label("GUI");
     let static_lib = gtk::CheckButton::with_label("Static library");
@@ -236,6 +251,7 @@ fn build_pages(options: &ProjectOptions) -> Pages {
 
     Pages {
         notebook,
+        preserved: options.clone(),
         gui,
         static_lib,
         dynamic_lib,
@@ -308,4 +324,45 @@ fn entry(text: &str) -> gtk::Entry {
         .hexpand(true)
         .activates_default(true)
         .build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use devcpp_core::project::VersionInfo;
+
+    #[gtk::test]
+    fn collect_preserves_options_not_rendered_by_the_dialog() {
+        let options = ProjectOptions {
+            private_resource: "app.rc".to_string(),
+            resource_includes: "resources".to_string(),
+            use_custom_makefile: true,
+            custom_makefile: "custom.mk".to_string(),
+            folders: "src=Sources".to_string(),
+            include_version_info: true,
+            support_xp_themes: true,
+            compiler_set: 3,
+            compiler_options: vec![1, 2, 3],
+            version_info: VersionInfo {
+                company_name: "Dev-C++ Rust".to_string(),
+                product_name: "demo".to_string(),
+                ..VersionInfo::default()
+            },
+            ..ProjectOptions::default()
+        };
+
+        let pages = build_pages(&options);
+        let collected = pages.collect();
+
+        assert_eq!(collected.private_resource, options.private_resource);
+        assert_eq!(collected.resource_includes, options.resource_includes);
+        assert_eq!(collected.use_custom_makefile, options.use_custom_makefile);
+        assert_eq!(collected.custom_makefile, options.custom_makefile);
+        assert_eq!(collected.folders, options.folders);
+        assert_eq!(collected.include_version_info, options.include_version_info);
+        assert_eq!(collected.support_xp_themes, options.support_xp_themes);
+        assert_eq!(collected.compiler_set, options.compiler_set);
+        assert_eq!(collected.compiler_options, options.compiler_options);
+        assert_eq!(collected.version_info, options.version_info);
+    }
 }

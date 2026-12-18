@@ -10,3 +10,5 @@
 
 pub mod editor;
 pub mod panels;
+#[path = "shortcuts.rs"]
+pub mod shortcuts;
