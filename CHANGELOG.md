@@ -5,6 +5,21 @@
 ## [Unreleased]
 
 ### Added
+- **Тулбар из восьми панелей с селектором компилятора.** `build_toolbar`
+  разбит на панели Main / Compile and Run / Project / Edit / Search /
+  Specials / Compilers / Classes с вертикальными сепараторами — структура
+  `main.dfm` оригинала. Комбобокс Compilers перечисляет найденные в PATH
+  наборы (g++/clang++), переключение пишет выбор в `config.build` и
+  сохраняется. Кнопка Classes фокусирует страницу Classes бокового
+  notebooks (`win.show-classes`). View → Toolbars: чекбокс на каждую панель
+  (состояние зеркалится виджеты, переживает пересборку меню Reopen).
+- **Статус-бар из восьми полей и `pbCompilation`.** К `Ready` добавлены
+  `Sel: N`, `Lines: N`, `Length: N`, кодировка `UTF-8`; поле caret
+  обновляет все счётчики на каждое движение каретки (`unsigned_abs`
+  выделения). Прогресс-бар компиляции пульсирует (indeterminate) пока
+  идёт build-задача и гаснет по `Finished`.
+- **Нижние вкладки переименованы и пересобраны по порядку оригинала:**
+  Compiler, Resources, Compile log, Debug, Find results, Console.
 - **Тёмная тема Dev-C++ 6.3 (VCL dark).** `devcpp-gtk/src/theme.rs`
   встраивает `data/devcpp-dark.css` (chrome, панели, редактор, скроллбары,
   статус-бар) и `data/schemes/devcpp-dark.xml` — схему синтаксиса

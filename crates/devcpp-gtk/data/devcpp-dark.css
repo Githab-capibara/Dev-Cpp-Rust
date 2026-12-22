@@ -94,7 +94,6 @@ textview text {
   background-color: #1e1e1e;
   color: #d4d4d4;
   caret-color: #aeafad;
-  selection: #264f78;
 }
 
 textview text selection {

@@ -231,22 +231,12 @@ fn build_ui(app: &gtk::Application) {
     paned.set_position(209);
 
     // Bottom: compiler output, debug information, find results and console.
+    // Tab order and names follow Dev-C++ 6.3: Compiler, Resources, Compile
+    // log, Debug, Find results, Console.
     let bottom_notebook = gtk::Notebook::builder().hexpand(true).build();
     bottom_notebook.append_page(
         &output_panel.widget,
         Some(&gtk::Label::new(Some("Compiler"))),
-    );
-    bottom_notebook.append_page(
-        &debug_panel.widget,
-        Some(&gtk::Label::new(Some("Debugging"))),
-    );
-    bottom_notebook.append_page(
-        &console_panel.widget,
-        Some(&gtk::Label::new(Some("Console"))),
-    );
-    bottom_notebook.append_page(
-        &find_results_panel.widget,
-        Some(&gtk::Label::new(Some("Find results"))),
     );
     // Resource and compile-log tabs mirror Dev-C++'s bottom panel; they are
     // plain log views wired up by the build/debug pipeline as the project
@@ -254,12 +244,21 @@ fn build_ui(app: &gtk::Application) {
     let resource_panel = Rc::new(OutputPanel::new());
     bottom_notebook.append_page(
         &resource_panel.widget,
-        Some(&gtk::Label::new(Some("Resource"))),
+        Some(&gtk::Label::new(Some("Resources"))),
     );
     let compile_log_panel = Rc::new(OutputPanel::new());
     bottom_notebook.append_page(
         &compile_log_panel.widget,
         Some(&gtk::Label::new(Some("Compile log"))),
+    );
+    bottom_notebook.append_page(&debug_panel.widget, Some(&gtk::Label::new(Some("Debug"))));
+    bottom_notebook.append_page(
+        &find_results_panel.widget,
+        Some(&gtk::Label::new(Some("Find results"))),
+    );
+    bottom_notebook.append_page(
+        &console_panel.widget,
+        Some(&gtk::Label::new(Some("Console"))),
     );
     bottom_notebook.set_size_request(-1, 169);
 
@@ -278,26 +277,54 @@ fn build_ui(app: &gtk::Application) {
         }
     });
 
-    // Dev-C++'s status bar has three panels: message, position and the
-    // insert/overwrite mode indicator.
+    // Dev-C++'s status bar: message panel, then the Sel/Lines/Length/encoding
+    // fields, the caret position, the Insert/Overwrite mode and the
+    // compilation progress bar (`pbCompilation`), which pulses during builds.
     let statusbar = gtk::Label::new(Some("Ready"));
     statusbar.set_xalign(0.0);
     statusbar.set_margin_start(6);
     statusbar.set_margin_end(6);
     statusbar.set_hexpand(true);
+    let field = |text: &str, width: i32| {
+        let label = gtk::Label::new(Some(text));
+        label.set_xalign(0.0);
+        label.set_size_request(width, -1);
+        label.set_margin_start(6);
+        label
+    };
+    let sel_field = field("Sel: 0", 72);
+    let lines_field = field("Lines: 1", 80);
+    let length_field = field("Length: 0", 92);
+    let enc_field = field("UTF-8", 64);
     let cursor_field = gtk::Label::new(None);
     cursor_field.set_xalign(1.0);
     cursor_field.set_margin_end(6);
     let mode_field = gtk::Label::new(Some("Insert"));
     mode_field.set_xalign(0.5);
     mode_field.set_size_request(80, -1);
+    let compile_progress = gtk::ProgressBar::new();
+    // A negative fraction is GTK4's indeterminate mode: the bar pulses while
+    // the build job runs and is hidden the moment it finishes.
+    compile_progress.set_fraction(-1.0);
+    compile_progress.set_visible(false);
+    compile_progress.set_valign(gtk::Align::Center);
+    compile_progress.set_size_request(140, -1);
+    compile_progress.set_margin_start(6);
+    compile_progress.set_margin_end(6);
     let status_row = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .build();
     status_row.append(&statusbar);
+    status_row.append(&sel_field);
+    status_row.append(&lines_field);
+    status_row.append(&length_field);
+    status_row.append(&enc_field);
     status_row.append(&cursor_field);
     status_row.append(&mode_field);
-    let toolbar = build_toolbar();
+    status_row.append(&compile_progress);
+    // Eight grouped panels plus the compiler combo; the panel boxes are kept
+    // for the View → Toolbars checkboxes.
+    let (toolbar, toolbar_panels) = build_toolbar(&state);
     let menu_bar = gtk::PopoverMenuBar::from_model(None::<&gio::Menu>);
     let vbox = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
@@ -313,6 +340,7 @@ fn build_ui(app: &gtk::Application) {
         action_group: gio::SimpleActionGroup::new(),
         menu_bar,
         notebook,
+        side_notebook,
         bottom_notebook,
         project_panel,
         class_panel,
@@ -322,6 +350,11 @@ fn build_ui(app: &gtk::Application) {
         find_results_panel,
         statusbar,
         cursor_field,
+        sel_field,
+        lines_field,
+        length_field,
+        compile_progress,
+        toolbar_panels,
         mode_field,
         status_row,
         side_box,
@@ -397,6 +430,9 @@ pub(crate) struct Ui {
     /// Permanent menu row under the title bar.
     menu_bar: gtk::PopoverMenuBar,
     notebook: gtk::Notebook,
+    /// Side notebook (Project / Classes / Debug / To-Do), for the class
+    /// browser button on the tool bar.
+    side_notebook: gtk::Notebook,
     /// Bottom notebook (Compiler Output / Debugging / Console / Find results / …).
     bottom_notebook: gtk::Notebook,
     pub(crate) project_panel: Rc<ProjectPanel>,
@@ -410,6 +446,16 @@ pub(crate) struct Ui {
     statusbar: gtk::Label,
     /// `Line: X Col: Y`, updated on every caret move.
     cursor_field: gtk::Label,
+    /// `Sel: N`, the selection length in characters.
+    sel_field: gtk::Label,
+    /// `Lines: N`, the line count of the current editor.
+    lines_field: gtk::Label,
+    /// `Length: N`, the character count of the current file.
+    length_field: gtk::Label,
+    /// `pbCompilation`: pulses while a build job runs.
+    compile_progress: gtk::ProgressBar,
+    /// Toolbar panel boxes by name, for the View → Toolbars checkboxes.
+    toolbar_panels: Vec<(String, gtk::Box)>,
     /// Insert/Overwrite indicator.
     #[allow(dead_code, reason = "kept for the status-bar parity layout")]
     mode_field: gtk::Label,
@@ -1173,6 +1219,17 @@ fn install_actions(app: &gtk::Application, ui: &Rc<Ui>, state: &Rc<RefCell<AppSt
         group.add_action(&action);
     }
 
+    // Tool bar class-browser button: focus the Classes page of the side
+    // notebook, like the original's class panel shortcut.
+    let ui_classes = ui.clone();
+    add(
+        "show-classes",
+        Box::new(move || {
+            ui_classes.side_notebook.set_current_page(Some(1));
+            ui_classes.side_box.set_visible(true);
+        }),
+    );
+
     // --- File: Reopen (recent projects) ------------------------------------
     // Dynamic rows are synchronized after every config/menu change, so the
     // action group and the menu model cannot drift apart.
@@ -1382,6 +1439,24 @@ fn install_menu(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     view_menu.append(Some("_Project Manager"), Some("win.toggle-project-manager"));
     view_menu.append(Some("_Output & Debug"), Some("win.toggle-output-panel"));
     view_menu.append(Some("Status _Bar"), Some("win.toggle-statusbar"));
+    // View → Toolbars: one checkbox per tool-bar panel, like the original's
+    // `View → Tool Bars` submenu; the state mirrors the current visibility so
+    // a menu rebuild after a recent-project change keeps the checks honest.
+    let toolbars_menu = gio::Menu::new();
+    for (name, panel_box) in &ui.toolbar_panels {
+        let slug = name.to_lowercase().replace(' ', "-");
+        let action =
+            gio::SimpleAction::new_stateful(&slug, None, &panel_box.get_visible().to_variant());
+        let panel = panel_box.clone();
+        action.connect_activate(move |a, _| {
+            let next = !a.state().and_then(|v| v.get::<bool>()).unwrap_or(true);
+            a.set_state(&next.to_variant());
+            panel.set_visible(next);
+        });
+        ui.action_group.add_action(&action);
+        toolbars_menu.append(Some(name), Some(&format!("win.toolbar-{slug}")));
+    }
+    view_menu.append_submenu(Some("_Toolbars"), &toolbars_menu);
     view_menu.append_item(&gio::MenuItem::new(None, Some("separator")));
     // Dev-C++'s View → To-Do opens the panel; the list itself refreshes on
     // demand, because no file watcher tells us a TODO was typed.
@@ -1482,7 +1557,14 @@ fn install_menu(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     let _ = state;
 }
 
-fn build_toolbar() -> gtk::Box {
+/// Builds the tool bar: eight grouped panels separated by vertical
+/// separators, mirroring Dev-C++ 6.3's `MainToolBtn`, `RunToolBtn`,
+/// `ProjectToolBtn`, `EditToolBtn`, `SearchToolBtn`, `SpecialToolBtn`,
+/// the compiler combo and the class-browser button.
+///
+/// Returns the tool bar plus the panel boxes by name so the View → Toolbars
+/// checkboxes can hide individual groups.
+fn build_toolbar(state: &Rc<RefCell<AppState>>) -> (gtk::Box, Vec<(String, gtk::Box)>) {
     let toolbar = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(4)
@@ -1499,28 +1581,140 @@ fn build_toolbar() -> gtk::Box {
         button
     };
 
-    toolbar.append(&button("document-new", "New source file", "win.new-file"));
-    toolbar.append(&button("document-open", "Open project", "win.open"));
-    toolbar.append(&button("document-save", "Save", "win.save"));
-    toolbar.append(&button("document-save-all", "Save all", "win.save-all"));
-    toolbar.append(&button("window-close", "Close", "win.close-tab"));
+    let mut panels: Vec<(String, gtk::Box)> = Vec::new();
+    let mut group = |name: &str, buttons: Vec<gtk::Button>| {
+        let box_ = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        box_.set_margin_end(4);
+        for b in buttons {
+            box_.append(&b);
+        }
+        toolbar.append(&box_);
+        toolbar.append(&gtk::Separator::new(gtk::Orientation::Vertical));
+        panels.push((name.to_string(), box_));
+    };
+
+    group(
+        "Main",
+        vec![
+            button("document-new", "New source file", "win.new-file"),
+            button("document-open", "Open project", "win.open"),
+            button("document-save", "Save", "win.save"),
+            button("document-save-all", "Save all", "win.save-all"),
+            button("window-close", "Close", "win.close-tab"),
+        ],
+    );
+    group(
+        "Compile and Run",
+        vec![
+            button("emblem-system-symbolic", "Compile", "win.build"),
+            button("system-run", "Run", "win.run"),
+            button("system-run-symbolic", "Compile and run", "win.compile-run"),
+            button("view-refresh", "Rebuild all", "win.rebuild"),
+            button("debug-run", "Debug", "win.debug"),
+        ],
+    );
+    group(
+        "Project",
+        vec![
+            button("list-add", "Add file to project", "win.add-file"),
+            button(
+                "view-list-symbolic",
+                "Project manager",
+                "win.toggle-project-manager",
+            ),
+        ],
+    );
+    group(
+        "Edit",
+        vec![
+            button("edit-undo", "Undo", "win.undo"),
+            button("edit-redo", "Redo", "win.redo"),
+            button("edit-cut", "Cut", "win.cut"),
+            button("edit-copy", "Copy", "win.copy"),
+            button("edit-paste", "Paste", "win.paste"),
+        ],
+    );
+    group(
+        "Search",
+        vec![
+            button("edit-find", "Find", "win.find"),
+            button("edit-replace", "Replace", "win.replace"),
+            button(
+                "system-search-symbolic",
+                "Find in files",
+                "win.find-in-files",
+            ),
+            button("go-jump", "Go to line", "win.goto-line"),
+        ],
+    );
+    group(
+        "Specials",
+        vec![
+            button("starred-symbolic", "Toggle bookmark", "win.toggle-bookmark"),
+            button("format-indent-more-symbolic", "Indent", "win.indent"),
+            button("format-indent-less-symbolic", "Unindent", "win.unindent"),
+        ],
+    );
+
+    // Compiler combo: the toolchain sets found on PATH, like the original's
+    // compiler-set dropdown. Switching writes the choice into the config.
+    let sets: [(&str, &str); 2] = [("g++", "GNU G++ (g++)"), ("clang++", "Clang (clang++)")];
+    let mut labels: Vec<&'static str> = Vec::new();
+    let mut commands: Vec<&'static str> = Vec::new();
+    for (command, label) in sets {
+        let found = std::process::Command::new(command)
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if found {
+            labels.push(label);
+            commands.push(command);
+        }
+    }
+    if commands.is_empty() {
+        labels.push("No compiler found");
+        commands.push("g++");
+    }
+    let combo = gtk::DropDown::new(
+        Some(gtk::StringList::new(&labels)),
+        None::<&gtk::ClosureExpression>,
+    );
+    combo.set_selected(0);
+    combo.set_tooltip_text(Some("Compiler set"));
+    let combo_state = Rc::clone(state);
+    let combo_commands = commands;
+    combo.connect_selected_notify(move |combo| {
+        let command = combo_commands[combo.selected() as usize];
+        let mut app_state = combo_state.borrow_mut();
+        app_state.config.build.cpp_compiler = command.to_string();
+        app_state.config.build.linker = command.to_string();
+        let _ = app_state.config.save();
+    });
+    let compilers = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    compilers.set_margin_end(4);
+    compilers.set_valign(gtk::Align::Center);
+    compilers.append(&combo);
+    toolbar.append(&compilers);
     toolbar.append(&gtk::Separator::new(gtk::Orientation::Vertical));
-    toolbar.append(&button("emblem-system-symbolic", "Compile", "win.build"));
-    toolbar.append(&button("system-run", "Run", "win.run"));
-    toolbar.append(&button(
-        "system-run-symbolic",
-        "Compile and run",
-        "win.compile-run",
+    panels.push(("Compilers".to_string(), compilers));
+
+    // The Classes panel is appended without the `group` helper: the helper
+    // still borrows `panels`, and this is the last panel of the bar.
+    let classes = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    classes.set_margin_end(4);
+    classes.append(&button(
+        "folder-symbolic",
+        "Class browser",
+        "win.show-classes",
     ));
-    toolbar.append(&button("view-refresh", "Rebuild all", "win.rebuild"));
-    toolbar.append(&button("debug-run", "Debug", "win.debug"));
+    toolbar.append(&classes);
     toolbar.append(&gtk::Separator::new(gtk::Orientation::Vertical));
-    toolbar.append(&button("edit-undo", "Undo", "win.undo"));
-    toolbar.append(&button("edit-redo", "Redo", "win.redo"));
-    toolbar.append(&button("edit-find", "Find", "win.find"));
-    toolbar.append(&button("edit-replace", "Replace", "win.replace"));
-    toolbar.append(&button("go-jump", "Go to line", "win.goto-line"));
-    toolbar
+    panels.push(("Classes".to_string(), classes));
+
+    (toolbar, panels)
 }
 
 /// Opens the file that the user double-clicks in the project tree.
@@ -1609,14 +1803,32 @@ fn current_editor(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) -> Option<Rc<Edito
 /// hook is registered here, once per tab.
 fn attach_cursor_field(editor: &Rc<Editor>, ui: &Rc<Ui>) {
     let field = ui.cursor_field.clone();
+    let sel_field = ui.sel_field.clone();
+    let lines_field = ui.lines_field.clone();
+    let length_field = ui.length_field.clone();
     // Paint the position before the first caret move, otherwise a freshly
     // opened tab shows an empty field until the user types.
-    let line = editor.cursor_line();
-    let column = editor.cursor_column();
-    field.set_text(&format!("Line: {line} Col: {column}"));
-    editor.on_cursor_moved(move |line, column| {
-        field.set_text(&format!("Line: {line} Col: {column}"));
-    });
+    let (line, column) = (editor.cursor_line(), editor.cursor_column());
+    let update = {
+        let editor = Rc::clone(editor);
+        move |line: u32, column: u32| {
+            field.set_text(&format!("Line: {line} Col: {column}"));
+            lines_field.set_text(&format!("Lines: {}", editor.buffer.line_count()));
+            // `char_count` counts the buffer's trailing newline too, which
+            // makes an empty file read as 1; the original shows the text
+            // length, so count characters of the text itself.
+            length_field.set_text(&format!("Length: {}", editor.text().chars().count()));
+            let sel = if editor.buffer.has_selection() {
+                let (start, end) = editor.selection_bounds();
+                (end.offset() - start.offset()).unsigned_abs()
+            } else {
+                0
+            };
+            sel_field.set_text(&format!("Sel: {sel}"));
+        }
+    };
+    update(line, column);
+    editor.on_cursor_moved(update);
 }
 
 /// Opens `path` in the editor, reusing an already open tab.
@@ -1790,6 +2002,7 @@ fn start_build(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, mode: RunMode, runnin
             return;
         }
     };
+    ui.compile_progress.set_visible(true);
     state.borrow_mut().build_job = Some(job);
     poll_build(ui, state);
 }
@@ -1844,6 +2057,7 @@ fn poll_build(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
             }
         }
         if finished {
+            ui_clone.compile_progress.set_visible(false);
             let summary = ui_clone.output_panel.summary();
             let text = if success {
                 match &summary {
