@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use gtk::gdk;
 use gtk::glib;
 use gtk::prelude::*;
 
@@ -624,6 +625,7 @@ pub fn show_error(parent: &gtk::ApplicationWindow, title: &str, message: &str) {
         .buttons(gtk::ButtonsType::Close)
         .title(title)
         .build();
+    esc_close(&dialog);
     dialog.set_text(Some(message));
     dialog.connect_response(|dialog, _| dialog.close());
     dialog.show();
@@ -638,6 +640,7 @@ pub fn show_info(parent: &gtk::ApplicationWindow, title: &str, message: &str) {
         .buttons(gtk::ButtonsType::Close)
         .title(title)
         .build();
+    esc_close(&dialog);
     dialog.set_text(Some(message));
     dialog.connect_response(|dialog, _| dialog.close());
     dialog.show();
@@ -657,6 +660,7 @@ pub fn confirm(parent: &gtk::ApplicationWindow, title: &str, message: &str) -> b
         .title(title)
         .text(message)
         .build();
+    esc_close(&dialog);
     dialog.add_button("Discard changes", gtk::ResponseType::Yes);
     dialog.add_button("Cancel", gtk::ResponseType::Cancel);
     dialog.set_default_response(gtk::ResponseType::Cancel);
@@ -682,6 +686,29 @@ pub fn confirm(parent: &gtk::ApplicationWindow, title: &str, message: &str) -> b
     dialog.present();
     loop_.run();
     answer.get()
+}
+
+/// Closes a dialog on Escape, matching the original's `ModalResult` cancel.
+///
+/// GTK4 dialogs do not bind Escape themselves, so every window the app opens
+/// as a modal (Compiler Options, New Project, Find in Files, …) gets this
+/// controller; the main window never receives it because its own Escape
+/// handler lives on a different widget.
+pub fn esc_close(window: &impl IsA<gtk::Window>) {
+    let weak = window.upcast_ref::<gtk::Window>().downgrade();
+    let controller = gtk::EventControllerKey::new();
+    controller.connect_key_pressed(move |_ctrl, keyval, _code, _state| {
+        if keyval == gdk::Key::Escape {
+            if let Some(window) = weak.upgrade() {
+                window.close();
+            }
+            return glib::Propagation::Stop;
+        }
+        glib::Propagation::Proceed
+    });
+    window
+        .upcast_ref::<gtk::Window>()
+        .add_controller(controller);
 }
 
 /// The path of the file stored in a tree row.

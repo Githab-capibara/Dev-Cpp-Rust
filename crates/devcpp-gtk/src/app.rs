@@ -163,6 +163,10 @@ fn remember_project(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, path: &Path) {
 
 fn build_ui(app: &gtk::Application) {
     let config = Config::load();
+    // The bundled dark scheme must be registered before the first editor is
+    // built, and the dark palette before the first widget is realised.
+    crate::theme::register_dark_scheme();
+    let theme_name = crate::theme::selected(&config.theme).to_string();
     let toolchain = Toolchain::detect();
 
     let state = Rc::new(RefCell::new(AppState {
@@ -181,6 +185,8 @@ fn build_ui(app: &gtk::Application) {
         .default_width(1285)
         .default_height(689)
         .build();
+
+    crate::theme::apply(&window, &theme_name);
 
     let notebook = gtk::Notebook::builder().hexpand(true).vexpand(true).build();
     notebook.set_tab_pos(gtk::PositionType::Top);
@@ -1971,6 +1977,7 @@ fn show_new_project_wizard(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
         .default_width(460)
         .resizable(false)
         .build();
+    panels::esc_close(&dialog);
 
     let grid = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
@@ -2563,6 +2570,7 @@ fn show_about_dialog(parent: &gtk::ApplicationWindow) {
         .license_type(gtk::License::MitX11)
         .website("https://github.com/Githab-capibara/Dev-Cpp-Rust")
         .build();
+    panels::esc_close(&dialog);
     dialog.set_authors(&["Dev-C++ Rust Contributors"]);
     dialog.present();
 }
@@ -2608,6 +2616,7 @@ fn show_tip_of_the_day(parent: &gtk::ApplicationWindow) {
         .text("Tip of the Day")
         .secondary_text(tip)
         .build();
+    panels::esc_close(&dialog);
     dialog.add_button("Close", gtk::ResponseType::Close);
     dialog.present();
 }
@@ -2622,6 +2631,7 @@ fn show_format_options_dialog(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
         .default_width(420)
         .default_height(220)
         .build();
+    panels::esc_close(&dialog);
     let grid = gtk::Grid::builder()
         .row_spacing(8)
         .column_spacing(12)
@@ -2701,6 +2711,7 @@ fn show_window_list(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
         .default_width(420)
         .default_height(320)
         .build();
+    panels::esc_close(&dialog);
     let list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::Single)
         .build();
@@ -2853,6 +2864,7 @@ fn show_tool_configurator(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
         .modal(true)
         .child(&content)
         .build();
+    panels::esc_close(&dialog);
     dialog.add_button("Close", gtk::ResponseType::Close);
 
     // Shared list refiller: every handler rebuilds the list after a change.
@@ -2994,6 +3006,7 @@ fn show_tool_editor(
         .modal(true)
         .child(&form)
         .build();
+    panels::esc_close(&editor_dialog);
     editor_dialog.add_button("Cancel", gtk::ResponseType::Cancel);
     editor_dialog.add_button("Save", gtk::ResponseType::Ok);
 
@@ -3231,6 +3244,7 @@ fn show_editor_config_dialog(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
         .modal(true)
         .default_width(420)
         .build();
+    panels::esc_close(&dialog);
     let grid = gtk::Grid::builder()
         .row_spacing(8)
         .column_spacing(12)
@@ -3382,6 +3396,7 @@ fn show_watch_dialog(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
             ("Watch", gtk::ResponseType::Accept),
         ],
     );
+    panels::esc_close(&dialog);
     dialog.content_area().append(&entry);
     let state_watch = state.clone();
     dialog.connect_response(move |dialog, response| {
@@ -3425,6 +3440,7 @@ fn show_find_in_files(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
         .default_width(620)
         .default_height(480)
         .build();
+    panels::esc_close(&dialog);
     let entry = gtk::Entry::builder()
         .placeholder_text("Search for")
         .hexpand(true)
@@ -3533,6 +3549,7 @@ fn show_goto_line_dialog(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
         .default_width(320)
         .default_height(140)
         .build();
+    panels::esc_close(&dialog);
     let entry = gtk::Entry::builder()
         .placeholder_text("Line number")
         .activates_default(true)
@@ -3604,6 +3621,7 @@ fn show_goto_function_dialog(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
         .default_width(420)
         .default_height(480)
         .build();
+    panels::esc_close(&dialog);
     let entry = gtk::Entry::builder().placeholder_text("Filter").build();
     let list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::Single)
@@ -3689,6 +3707,7 @@ fn show_evaluate_dialog(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
             ("Evaluate", gtk::ResponseType::Accept),
         ],
     );
+    panels::esc_close(&dialog);
     let box_ = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .build();
@@ -3723,6 +3742,7 @@ fn show_arguments_dialog(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, current: St
             ("OK", gtk::ResponseType::Accept),
         ],
     );
+    panels::esc_close(&dialog);
     dialog.content_area().append(&entry);
     let state_set = state.clone();
     let entry_clone = entry.clone();

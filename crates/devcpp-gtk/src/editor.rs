@@ -1477,6 +1477,16 @@ impl Editor {
             sourceview::BackgroundPatternType::None
         });
         buffer.set_highlight_matching_brackets(cfg.brace_matching);
+        // The bundled `devcpp-dark` scheme is the parity default; a config
+        // with an explicit scheme name overrides it.
+        let scheme_id = if cfg.style_scheme.is_empty() {
+            "devcpp-dark"
+        } else {
+            cfg.style_scheme.as_str()
+        };
+        if let Some(scheme) = sourceview::StyleSchemeManager::default().scheme(scheme_id) {
+            buffer.set_style_scheme(Some(&scheme));
+        }
         // Word wrap is a view property, not CSS; the font stays in CSS.
         view.set_wrap_mode(if cfg.word_wrap {
             gtk::WrapMode::Word

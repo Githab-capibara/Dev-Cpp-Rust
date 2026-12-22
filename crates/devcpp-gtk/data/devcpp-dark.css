@@ -1,0 +1,259 @@
+/*
+ * Embarcadero Dev-C++ 6.3 dark style for the GTK4 front-end.
+ *
+ * The original ships its VCL themes as compiled style sets; the closest a
+ * GTK4 build can get is a CSS palette that reproduces the look: near-black
+ * chrome, dark-gray panels, a black editor background with light text, and
+ * blue accent on selections and focus. Loaded with application priority so
+ * it wins over Adwaita and over GtkSourceView's own style schemes.
+ */
+
+/* --- Window chrome ------------------------------------------------------- */
+window,
+.background {
+  background-color: #252526;
+  color: #d4d4d4;
+}
+
+/* --- Menu bar ------------------------------------------------------------ */
+popover menubar,
+.menubar {
+  background-color: #2d2d30;
+  color: #d4d4d4;
+}
+
+menubar button,
+popover.menu button {
+  color: #d4d4d4;
+}
+
+popover.menu,
+popover.menu contents {
+  background-color: #2d2d30;
+  color: #d4d4d4;
+}
+
+popover.menu modelbutton,
+popover.menu listitem {
+  color: #d4d4d4;
+}
+
+popover.menu modelbutton:hover,
+popover.menu listitem:hover {
+  background-color: #264f78;
+  color: #ffffff;
+}
+
+/* --- Toolbar ------------------------------------------------------------- */
+toolbar,
+.toolbar {
+  background-color: #2d2d30;
+}
+
+toolbar button,
+.toolbar button {
+  color: #d4d4d4;
+  background: none;
+  border: none;
+  box-shadow: none;
+  padding: 2px 4px;
+  min-height: 24px;
+  min-width: 24px;
+}
+
+toolbar button:hover,
+.toolbar button:hover {
+  background-color: #3e3e42;
+}
+
+/* --- Notebook tabs ------------------------------------------------------- */
+notebook > header {
+  background-color: #2d2d30;
+}
+
+notebook > header > tabs > tab {
+  background-color: #2d2d30;
+  color: #b0b0b0;
+  border: 1px solid #3f3f46;
+  padding: 3px 10px;
+}
+
+notebook > header > tabs > tab:checked {
+  background-color: #1e1e1e;
+  color: #ffffff;
+  border-color: #264f78;
+}
+
+notebook > header > tabs > tab:hover {
+  background-color: #3e3e42;
+}
+
+/* --- Editor -------------------------------------------------------------- */
+textview,
+textview text {
+  background-color: #1e1e1e;
+  color: #d4d4d4;
+  caret-color: #aeafad;
+  selection: #264f78;
+}
+
+textview text selection {
+  background-color: #264f78;
+  color: #ffffff;
+}
+
+textview text:focus {
+  /* keep the same palette */
+}
+
+/* Line numbers gutter */
+textview > bottom-left-gutter,
+textview > top-left-gutter {
+  background-color: #1e1e1e;
+  color: #858585;
+}
+
+/* Current line highlight, a touch lighter than the editor background */
+textview text:focus text:not(:selected) {
+  /* no-op selector kept for clarity */
+}
+
+/* --- Side panels (project tree, classes, To-Do) -------------------------- */
+treeview,
+treeview.view {
+  background-color: #252526;
+  color: #d4d4d4;
+}
+
+treeview.view:selected,
+treeview:selected {
+  background-color: #264f78;
+  color: #ffffff;
+}
+
+treeview.view header button,
+columnview header button {
+  background-color: #2d2d30;
+  color: #d4d4d4;
+  border: 1px solid #3f3f46;
+}
+
+/* --- Output panels ------------------------------------------------------- */
+scrolledwindow {
+  background-color: #1e1e1e;
+  border-color: #3f3f46;
+}
+
+/* --- Status bar ---------------------------------------------------------- */
+.statusbar,
+.statusbar label {
+  background-color: #007acc;
+  color: #ffffff;
+}
+
+/* --- Inputs -------------------------------------------------------------- */
+entry,
+.spinbutton,
+dropdown,
+dropdown > button {
+  background-color: #3c3c3c;
+  color: #d4d4d4;
+  border-color: #3f3f46;
+  box-shadow: none;
+}
+
+entry:focus-within {
+  border-color: #264f78;
+}
+
+/* --- Buttons in dialogs -------------------------------------------------- */
+button {
+  background-color: #3c3c3c;
+  color: #d4d4d4;
+  border: 1px solid #3f3f46;
+  box-shadow: none;
+}
+
+button:hover {
+  background-color: #4a4a4e;
+}
+
+button:checked,
+button:active {
+  background-color: #264f78;
+  color: #ffffff;
+}
+
+button.suggested-action {
+  background-color: #0e639c;
+  color: #ffffff;
+  border-color: #0e639c;
+}
+
+/* --- Check boxes and labels ---------------------------------------------- */
+checkbutton,
+checkbutton label,
+label {
+  color: #d4d4d4;
+}
+
+checkbutton check {
+  background-color: #3c3c3c;
+  border-color: #3f3f46;
+  color: #ffffff;
+}
+
+/* --- Separators and panes ------------------------------------------------ */
+separator,
+paned separator {
+  background-color: #3f3f46;
+  min-width: 1px;
+  min-height: 1px;
+}
+
+paned highlight {
+  background-color: #264f78;
+}
+
+/* --- Scrollbars ---------------------------------------------------------- */
+scrollbar {
+  background-color: #252526;
+  border: none;
+}
+
+scrollbar > range > trough {
+  background-color: #252526;
+  border: none;
+}
+
+scrollbar > range > trough > slider {
+  background-color: #4a4a4e;
+  border: 1px solid #252526;
+  min-width: 8px;
+  min-height: 8px;
+}
+
+scrollbar > range > trough > slider:hover {
+  background-color: #5a5a5e;
+}
+
+/* --- Tooltips ------------------------------------------------------------ */
+tooltip {
+  background-color: #2d2d30;
+  color: #d4d4d4;
+}
+
+tooltip > contents {
+  background-color: #2d2d30;
+  padding: 4px 8px;
+}
+
+/* --- Dialogs ------------------------------------------------------------- */
+dialog,
+window dialog {
+  background-color: #2d2d30;
+}
+
+window.background.csd {
+  /* dialog title bars follow the chrome */
+}

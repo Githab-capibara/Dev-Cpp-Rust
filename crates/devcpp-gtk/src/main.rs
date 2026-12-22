@@ -16,6 +16,7 @@ mod compiler_options_dialog;
 mod editor;
 mod panels;
 mod project_options;
+mod theme;
 
 use anyhow::Result;
 

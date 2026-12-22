@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<style-scheme id="devcpp-dark" _name="Dev-C++ Dark" version="1.0">
+  <author>Dev-Cpp-Rust</author>
+  <description>Dark syntax scheme matching the Embarcadero Dev-C++ 6.3 editor look</description>
+
+  <style name="text" background="#1e1e1e" foreground="#d4d4d4"/>
+  <style name="cursor" foreground="#aeafad"/>
+  <style name="secondary-cursor" foreground="#aeafad"/>
+  <style name="current-line" background="#262627"/>
+  <style name="line-numbers" foreground="#858585" background="#1e1e1e"/>
+  <style name="selection" background="#264f78" foreground="#ffffff"/>
+  <style name="right-margin" background="#3f3f46"/>
+  <style name="background-pattern" background="#1e1e1e"/>
+  <style name="draw-spaces" color="#3f3f46"/>
+  <style name="bracket-match" background="#0e639c" foreground="#ffffff"/>
+  <style name="bad-red" foreground="#f44747"/>
+
+  <style name="def:comment" foreground="#6a9955"/>
+  <style name="def:note" foreground="#6a9955"/>
+  <style name="def:documentation" foreground="#6a9955"/>
+  <style name="def:string" foreground="#ce9178"/>
+  <style name="def:character" foreground="#ce9178"/>
+  <style name="def:special-char" foreground="#d7ba7d"/>
+  <style name="def:number" foreground="#b5cea8"/>
+  <style name="def:decimal" foreground="#b5cea8"/>
+  <style name="def:base-n-integer" foreground="#b5cea8"/>
+  <style name="def:floating-point" foreground="#b5cea8"/>
+  <style name="def:keyword" foreground="#569cd6"/>
+  <style name="def:boolean" foreground="#569cd6"/>
+  <style name="def:type" foreground="#4ec9b0"/>
+  <style name="def:builtin" foreground="#4ec9b0"/>
+  <style name="def:function" foreground="#dcdcaa"/>
+  <style name="def:preprocessor" foreground="#c586c0"/>
+  <style name="def:operator" foreground="#d4d4d4"/>
+  <style name="def:identifier" foreground="#d4d4d4"/>
+  <style name="def:variable" foreground="#9cdcfe"/>
+</style-scheme>

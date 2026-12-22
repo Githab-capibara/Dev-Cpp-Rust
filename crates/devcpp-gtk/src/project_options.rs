@@ -33,6 +33,7 @@ pub fn show_project_options(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
         .default_width(540)
         .default_height(560)
         .build();
+    crate::panels::esc_close(&dialog);
     let pages = build_pages(&options);
     let notebook = &pages.notebook;
 

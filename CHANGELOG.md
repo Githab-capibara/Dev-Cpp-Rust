@@ -5,6 +5,21 @@
 ## [Unreleased]
 
 ### Added
+- **Тёмная тема Dev-C++ 6.3 (VCL dark).** `devcpp-gtk/src/theme.rs`
+  встраивает `data/devcpp-dark.css` (chrome, панели, редактор, скроллбары,
+  статус-бар) и `data/schemes/devcpp-dark.xml` — схему синтаксиса
+  GtkSourceView; схема материализуется в `~/.config/devcpp/schemes/`
+  (переписывается только при изменении), CSS применяется к окну с
+  приоритетом USER, потому что GtkSourceView навешивает CSS схемы поверх
+  APPLICATION. Тёмная тема — дефолт: пустой `theme` в конфиге теперь
+  означает dark, явное имя схемы в Editor Options перекрывает её.
+- **Escape закрывает любой диалог.** `panels::esc_close` вешает
+  `EventControllerKey` на окно диалога и вызывает `close()`; подключён во
+  все 18 мест создания модальных окон (мастер New Project, Compiler
+  Options, Project Options, Editor Options, Find in Files, Go to
+  line/function, Watch, Evaluate, Program parameters, Configure Tools,
+  Tool, Formatting options, Window list, About, Tip, message-диалоги).
+  GTK4 не биндит Escape сам, поэтому без него диалоги висели до кнопки.
 - **To-Do list: маркеры по всему проекту, клик ведёт на строку.** Новый
   `devcpp_core::todo::scan(&Path, &str)` — чистый парсер `TODO`/`FIXME`/
   `XXX`, регистронезависимый, требующий границы слова с обеих сторон

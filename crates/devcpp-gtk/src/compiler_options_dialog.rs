@@ -67,6 +67,7 @@ pub fn show_compiler_options(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
         .default_width(620)
         .default_height(560)
         .build();
+    crate::panels::esc_close(&dialog);
     let pages = build_pages(&options);
 
     let apply = gtk::Button::with_label("Apply");
