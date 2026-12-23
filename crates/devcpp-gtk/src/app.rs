@@ -330,13 +330,17 @@ fn build_ui(app: &gtk::Application) {
         .build();
     vbox.append(&menu_bar);
     // The eight grouped panels make the toolbar the widest widget in the
-    // window. Unscrolled, it forced a ~1300px minimum width: on a narrower
-    // window GTK laid out against that minimum and clipped the right-hand
-    // side (and centred widgets against the phantom width). A scrolled
-    // window with policy *never* clips like the original TToolBar without
-    // contributing any minimum width.
+    // window: ~1300px of minimum width. Unscrolled it forced the whole
+    // window that wide, so a narrower window (Hyprland tiles at ~940) laid
+    // out against the phantom minimum, clipped the right side and centred
+    // widgets against it. A scrolled window fixes that, but the policy
+    // matters: *never* still propagates the child's minimum width (the
+    // child never scrolls, so it has to fit), while *automatic* lets the
+    // scroller shrink below the toolbar and scroll it instead — minimum
+    // width ~0, and the toolbar degrades to a horizontal scroll on narrow
+    // windows exactly like the original TToolBar overflow.
     let tool_scroll = gtk::ScrolledWindow::new();
-    tool_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Never);
+    tool_scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
     tool_scroll.set_child(Some(&toolbar));
     vbox.append(&tool_scroll);
     vbox.append(&main_paned);
