@@ -877,6 +877,13 @@ fn install_actions(app: &gtk::Application, ui: &Rc<Ui>, state: &Rc<RefCell<AppSt
         Box::new(move || show_tools(&ui_tools, &state_tools)),
     );
 
+    let ui_env = ui.clone();
+    let state_env = state.clone();
+    add(
+        "env-options",
+        Box::new(move || show_env_options_dialog(&ui_env, &state_env)),
+    );
+
     let ui_tools = ui.clone();
     let state_tools = state.clone();
     add(
@@ -1628,6 +1635,7 @@ fn install_menu(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
         tools_menu.append_item(&gio::MenuItem::new(None, Some("separator")));
     }
     tools_menu.append(Some("_Compiler Options…"), Some("win.compiler-options"));
+    tools_menu.append(Some("_Environment Options…"), Some("win.env-options"));
     tools_menu.append(Some("_Format Source"), Some("win.format"));
     tools_menu.append(Some("_Toolchain…"), Some("win.tools"));
     tools_menu.append(Some("_Configure Tools…"), Some("win.configure-tools"));
@@ -1702,11 +1710,15 @@ fn build_toolbar(state: &Rc<RefCell<AppState>>) -> (gtk::Box, Vec<(String, gtk::
         "Compile and Run",
         vec![
             button("emblem-system-symbolic", "Compile", "win.build"),
-            button("system-run", "Run", "win.run"),
-            button("system-run-symbolic", "Compile and run", "win.compile-run"),
+            button("media-playback-start-symbolic", "Run", "win.run"),
+            button(
+                "media-playback-start-symbolic",
+                "Compile and run",
+                "win.compile-run",
+            ),
             button("view-refresh", "Rebuild all", "win.rebuild"),
             button("debug-run", "Debug", "win.debug"),
-            button("process-stop-symbolic", "Stop", "win.stop-build"),
+            button("media-playback-stop-symbolic", "Stop", "win.stop-build"),
             button("applications-system-symbolic", "Profile", "win.profile"),
             button(
                 "dialog-information-symbolic",
@@ -3435,6 +3447,200 @@ fn show_tools(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     text.push_str("Profiler:       ");
     text.push_str(&format!("{:?}\n", tc.gprof.path));
     panels::show_info(&ui.window, "Toolchain", &text);
+}
+
+/// The file-type associations the IDE recognises, shown read-only on the
+/// Files tab of Environment Options (the original's `EnviroFrm` lists the
+/// same extension → role mapping).
+const ASSOCIATIONS: [(&str, &str); 12] = [
+    (".c", "C source"),
+    (".cpp", "C++ source"),
+    (".cxx", "C++ source"),
+    (".h", "C/C++ header"),
+    (".hpp", "C++ header"),
+    (".dev", "Dev-C++ project"),
+    (".rc", "Windows resource"),
+    (".o", "Object file"),
+    (".a", "Static library"),
+    (".so", "Shared library"),
+    (".dll", "Dynamic library"),
+    (".txt", "Plain text"),
+];
+
+/// Tools → Environment Options…: the `EnviroFrm` equivalent. Three sections
+/// cover the original's scope — General (language, style, behaviour),
+/// Directories (tool paths) and Files (associations) — and OK writes the
+/// whole set back to `config.toml`, re-applying the theme so the style
+/// combo takes effect immediately.
+fn show_env_options_dialog(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
+    let config = state.borrow().config.clone();
+    let dialog = gtk::Window::builder()
+        .title("Environment options")
+        .transient_for(&ui.window)
+        .modal(true)
+        .default_width(620)
+        .default_height(460)
+        .build();
+    panels::esc_close(&dialog);
+
+    let notebook = gtk::Notebook::new();
+
+    // --- General: language, style, behaviour ------------------------------
+    let general = gtk::Grid::builder()
+        .row_spacing(10)
+        .column_spacing(12)
+        .margin_top(14)
+        .margin_bottom(14)
+        .margin_start(14)
+        .margin_end(14)
+        .build();
+    let lang = gtk::DropDown::from_strings(&["System", "English", "Russian"]);
+    lang.set_selected(match config.language.as_str() {
+        "en" => 1,
+        "ru" => 2,
+        _ => 0,
+    });
+    let style = gtk::DropDown::from_strings(&["Dark", "Light"]);
+    style.set_selected(if crate::theme::selected(&config.theme) == "dark" {
+        0
+    } else {
+        1
+    });
+    let pause = gtk::CheckButton::with_label("Pause console programs after return");
+    pause.set_active(config.build.pause_console);
+    let remember = gtk::CheckButton::with_label("Restore window size on start");
+    remember.set_active(config.remember_window_size);
+    let jobs = gtk::SpinButton::with_range(0.0, 64.0, 1.0);
+    jobs.set_value(config.build.parallel_jobs as f64);
+    general.attach(&gtk::Label::new(Some("Interface language =")), 0, 0, 1, 1);
+    general.attach(&lang, 1, 0, 1, 1);
+    general.attach(&gtk::Label::new(Some("Style =")), 0, 1, 1, 1);
+    general.attach(&style, 1, 1, 1, 1);
+    general.attach(&pause, 0, 2, 2, 1);
+    general.attach(&remember, 0, 3, 2, 1);
+    general.attach(
+        &gtk::Label::new(Some("Parallel jobs (0 = auto) =")),
+        0,
+        4,
+        1,
+        1,
+    );
+    general.attach(&jobs, 1, 4, 1, 1);
+    notebook.append_page(&general, Some(&gtk::Label::new(Some("General"))));
+
+    // --- Directories: tool paths ------------------------------------------
+    let dirs = gtk::Grid::builder()
+        .row_spacing(8)
+        .column_spacing(12)
+        .margin_top(14)
+        .margin_bottom(14)
+        .margin_start(14)
+        .margin_end(14)
+        .build();
+    let mut rows = Vec::new();
+    let mut entries = Vec::new();
+    for (label, value) in [
+        ("C compiler", config.build.c_compiler.clone()),
+        ("C++ compiler", config.build.cpp_compiler.clone()),
+        ("Linker", config.build.linker.clone()),
+        ("Debugger", config.build.debugger.clone()),
+        ("Make", config.build.make.clone()),
+        ("Formatter", config.build.formatter.clone()),
+        ("Profiler", config.build.profiler.clone()),
+    ] {
+        let entry = gtk::Entry::builder().text(&value).hexpand(true).build();
+        dirs.attach(
+            &gtk::Label::new(Some(&format!("{label} ="))),
+            0,
+            rows.len() as i32,
+            1,
+            1,
+        );
+        dirs.attach(&entry, 1, rows.len() as i32, 1, 1);
+        rows.push(label);
+        entries.push(entry);
+    }
+    notebook.append_page(&dirs, Some(&gtk::Label::new(Some("Directories"))));
+
+    // --- Files: associations ----------------------------------------------
+    let store = gtk::TreeStore::new(&[glib::GString::static_type(), glib::GString::static_type()]);
+    for (ext, role) in ASSOCIATIONS {
+        let row = store.append(None);
+        store.set(&row, &[(0, &ext), (1, &role)]);
+    }
+    let view = gtk::TreeView::with_model(&store);
+    for (i, title) in ["Extension", "Opens as"].iter().enumerate() {
+        let renderer = gtk::CellRendererText::new();
+        let column = gtk::TreeViewColumn::new();
+        column.set_title(title);
+        column.pack_start(&renderer, true);
+        column.add_attribute(&renderer, "text", i as i32);
+        view.append_column(&column);
+    }
+    let files_scroll = gtk::ScrolledWindow::builder()
+        .hexpand(true)
+        .vexpand(true)
+        .child(&view)
+        .build();
+    notebook.append_page(&files_scroll, Some(&gtk::Label::new(Some("Files"))));
+
+    let buttons = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(8)
+        .halign(gtk::Align::End)
+        .margin_top(10)
+        .margin_bottom(12)
+        .margin_start(12)
+        .margin_end(12)
+        .build();
+    let cancel = gtk::Button::with_label("Cancel");
+    let ok = gtk::Button::with_label("OK");
+    buttons.append(&cancel);
+    buttons.append(&ok);
+
+    let vertical = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .build();
+    vertical.append(&notebook);
+    vertical.append(&buttons);
+    dialog.set_child(Some(&vertical));
+
+    let weak = dialog.clone();
+    cancel.connect_clicked(move |_| weak.destroy());
+    let weak = dialog.clone();
+    let ui_apply = Rc::clone(ui);
+    let state_save = Rc::clone(state);
+    ok.connect_clicked(move |_| {
+        let mut config = state_save.borrow().config.clone();
+        config.language = match lang.selected() {
+            1 => "en",
+            2 => "ru",
+            _ => "",
+        }
+        .to_string();
+        config.theme = if style.selected() == 1 {
+            "light"
+        } else {
+            "dark"
+        }
+        .to_string();
+        config.build.pause_console = pause.is_active();
+        config.remember_window_size = remember.is_active();
+        config.build.parallel_jobs = jobs.value() as usize;
+        config.build.c_compiler = entries[0].text().to_string();
+        config.build.cpp_compiler = entries[1].text().to_string();
+        config.build.linker = entries[2].text().to_string();
+        config.build.debugger = entries[3].text().to_string();
+        config.build.make = entries[4].text().to_string();
+        config.build.formatter = entries[5].text().to_string();
+        config.build.profiler = entries[6].text().to_string();
+        let _ = config.save();
+        state_save.borrow_mut().config = config.clone();
+        // Re-apply so the style combo takes effect without a restart.
+        crate::theme::apply(&ui_apply.window, &config.theme);
+        weak.destroy();
+    });
+    dialog.present();
 }
 
 /// Shows the editor context menu at the last right-click position, like the

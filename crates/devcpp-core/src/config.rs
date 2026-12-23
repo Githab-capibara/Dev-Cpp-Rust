@@ -158,6 +158,8 @@ pub struct Config {
     pub tools: Vec<crate::tools::ToolEntry>,
     /// GTK theme name; empty means the system default.
     pub theme: String,
+    /// Interface language (`EnviroFrm`); empty follows the system locale.
+    pub language: String,
     /// Show the toolbar.
     pub show_toolbar: bool,
     /// Restore the window geometry on start.
@@ -172,6 +174,7 @@ impl Default for Config {
             recent_projects: Vec::new(),
             tools: Vec::new(),
             theme: String::new(),
+            language: String::new(),
             show_toolbar: true,
             remember_window_size: true,
         }
