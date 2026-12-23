@@ -17,6 +17,7 @@ mod editor;
 mod panels;
 mod project_options;
 mod theme;
+mod welcome;
 
 use anyhow::Result;
 

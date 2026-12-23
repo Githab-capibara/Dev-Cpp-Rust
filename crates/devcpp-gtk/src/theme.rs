@@ -65,6 +65,18 @@ pub fn apply(window: &gtk::ApplicationWindow, theme: &str) {
     window
         .style_context()
         .add_provider(&provider, gtk::STYLE_PROVIDER_PRIORITY_USER);
+    // The display-scoped copy is what actually paints: with only the
+    // window-scoped provider the palette never reached the widgets (the
+    // window's style context is replaced while the first layout runs), and
+    // the chrome stayed on the system theme. Display scope also styles the
+    // dialogs, which the original themes too.
+    if let Some(display) = gtk::gdk::Display::default() {
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &provider,
+            gtk::STYLE_PROVIDER_PRIORITY_USER,
+        );
+    }
 }
 
 /// The theme name a config selects, with the parity default applied.

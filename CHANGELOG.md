@@ -57,6 +57,23 @@
   whitespace, line numbers, auto save, right margin, smart home/end,
   matching braces, trailing-whitespace trim, плюс spin'ы интервала
   автосохранения и столбца правого поля.
+- **Welcome-страница при запуске.** Новый
+  `devcpp-gtk/src/welcome.rs` — страница с логотипом, списком последних
+  проектов и кнопкой Change Theme (цикл dark/light), которая показывается
+  вместо вкладки редактора при старте и снимается при открытии/создании
+  файла или проекта (`welcome::dismiss` в `open_file`/`open_new_editor`).
+- **Тулбар дочтилен до Table 2 отчёта.** Действия `stop-build`
+  (`BuildJob::cancel`), `profile` (gprof → панель вывода +
+  `Ui.profile_output`), `profiling-info` (сводка); кнопка Insert — popover
+  с `insert-date`/`insert-comment-header`; группы пересобраны: Main
+  (New…Print), Compile and Run (+Stop/Profile/Profiling Info), Project
+  (+New Unit/Remove/Options), Edit (только Undo/Redo), Search (+Find
+  Next), Specials, Compilers, Classes. Парсер проекта пишет в статус-бар
+  `Done parsing in N seconds` (`parse_project_status`).
+- **Тёмная тема наконец рисуется.** CSS-провайдер добавляется ещё и к display
+  (`style_context_add_provider_for_display`): окно-скоупный провайдер
+  терялся на первом layout, и chrome оставался на системной теме.
+  Display-скоуп заодно красит диалоги.
 
 ### Fixed
 - **Правый маржин не появлялся никогда:** `apply_editor_config` подавал
@@ -66,6 +83,16 @@
   только первая строка, поэтому блок из закомментированных и обычных
   строк оставлял половину строк без `//`. Toggle теперь построчный.
 - **AppState::apply_editor_settings** — новый метод (ADR-16).
+- **Тулбар выталкивал минимальную ширину окна ~1300px** (восемь панелей в
+  ряд): на узком окне GTK верстал против этого минимума и срезал правый
+  край, а центрированные виджеты съезжали. Тулбар обёрнут в
+  `ScrolledWindow` с политикой Never — как оригинальная TToolBar, он не
+  даёт минимальной ширины и не обрезается.
+- **`Done parsing in N seconds` перезаписывался счётчиком To-Do.**
+  `refresh_todo` ставила статус при каждом обновлении списка, в том числе
+  при открытии проекта. Статус вынесен в `todo_status` (только действие
+  View → Refresh To-Do List), а `refresh_todo` теперь только пересобирает
+  список — при открытии проекта сообщение парсера остаётся последним.
 
 ### Added
 - **Статусбар: `Line: X Col: Y` + итог сборки.** Новое поле `cursor_field`

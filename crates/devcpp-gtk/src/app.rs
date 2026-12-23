@@ -40,7 +40,7 @@ pub(crate) struct AppState {
     /// The active GDB session.
     debugger: Option<Debugger>,
     /// User configuration.
-    config: Config,
+    pub(crate) config: Config,
     /// The detected toolchain.
     toolchain: Toolchain,
 }
@@ -126,13 +126,12 @@ fn open_launch_target(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, path: &Path) {
         match Project::load(path) {
             Ok(project) => {
                 ui.project_panel.set_project(&project);
-                let symbol_index = index_for(&project);
+                let symbol_index = parse_project_status(ui, &project);
                 ui.class_panel.set_index(&symbol_index);
                 *state.borrow_mut().index.borrow_mut() = symbol_index;
                 state.borrow_mut().project = Some(project);
                 refresh_todo(ui, state);
                 remember_project(ui, state, path);
-                panels::set_status(&ui.statusbar, "Project opened");
                 open_project_sources(ui, state);
             }
             Err(e) => panels::show_error(&ui.window, "Cannot open project", &e.to_string()),
@@ -330,7 +329,16 @@ fn build_ui(app: &gtk::Application) {
         .orientation(gtk::Orientation::Vertical)
         .build();
     vbox.append(&menu_bar);
-    vbox.append(&toolbar);
+    // The eight grouped panels make the toolbar the widest widget in the
+    // window. Unscrolled, it forced a ~1300px minimum width: on a narrower
+    // window GTK laid out against that minimum and clipped the right-hand
+    // side (and centred widgets against the phantom width). A scrolled
+    // window with policy *never* clips like the original TToolBar without
+    // contributing any minimum width.
+    let tool_scroll = gtk::ScrolledWindow::new();
+    tool_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Never);
+    tool_scroll.set_child(Some(&toolbar));
+    vbox.append(&tool_scroll);
     vbox.append(&main_paned);
     vbox.append(&status_row);
     window.set_child(Some(&vbox));
@@ -354,6 +362,8 @@ fn build_ui(app: &gtk::Application) {
         lines_field,
         length_field,
         compile_progress,
+        profile_output: RefCell::new(String::new()),
+        welcome_page: RefCell::new(None),
         toolbar_panels,
         mode_field,
         status_row,
@@ -386,9 +396,9 @@ fn build_ui(app: &gtk::Application) {
     install_project_tree(&ui, &state);
 
     panels::set_status(&ui.statusbar, "Ready");
-    // Start with one editor tab focused, like any editor-first IDE: typing
-    // must never land on a toolbar button.
-    open_new_editor(&ui, &state);
+    // Dev-C++ 6.3 opens on its WELCOME page; the first editor tab appears
+    // only once the user starts real work (New Document, Open, launch target).
+    crate::welcome::show(&ui, &state);
     install_window_keys(&ui, &state);
     // Quitting must not leave the UI slot dangling: it holds the only strong
     // references outside the window tree.
@@ -429,7 +439,7 @@ pub(crate) struct Ui {
     action_group: gio::SimpleActionGroup,
     /// Permanent menu row under the title bar.
     menu_bar: gtk::PopoverMenuBar,
-    notebook: gtk::Notebook,
+    pub(crate) notebook: gtk::Notebook,
     /// Side notebook (Project / Classes / Debug / To-Do), for the class
     /// browser button on the tool bar.
     side_notebook: gtk::Notebook,
@@ -454,6 +464,10 @@ pub(crate) struct Ui {
     length_field: gtk::Label,
     /// `pbCompilation`: pulses while a build job runs.
     compile_progress: gtk::ProgressBar,
+    /// Last `gprof` report, shown by the Profiling Info button.
+    profile_output: RefCell<String>,
+    /// The WELCOME start page, while it is in front of the editor.
+    pub(crate) welcome_page: RefCell<Option<gtk::Box>>,
     /// Toolbar panel boxes by name, for the View → Toolbars checkboxes.
     toolbar_panels: Vec<(String, gtk::Box)>,
     /// Insert/Overwrite indicator.
@@ -641,7 +655,10 @@ fn install_actions(app: &gtk::Application, ui: &Rc<Ui>, state: &Rc<RefCell<AppSt
     let state_todo = state.clone();
     add(
         "refresh-todo",
-        Box::new(move || refresh_todo(&ui_todo, &state_todo)),
+        Box::new(move || {
+            refresh_todo(&ui_todo, &state_todo);
+            todo_status(&ui_todo, &state_todo);
+        }),
     );
 
     // --- Edit: bookmarks (Dev-C++ F2 / Shift+F2) --------------------------
@@ -1196,6 +1213,78 @@ fn install_actions(app: &gtk::Application, ui: &Rc<Ui>, state: &Rc<RefCell<AppSt
         }),
     );
 
+    // --- Execute: Stop, Profile, Profiling Info ----------------------------
+    // The original's Compile and Run panel carries Stop, Profile and
+    // Profiling Info beside Compile/Run/Rebuild/Debug; without them the panel
+    // showed six of the original's eight buttons.
+    let ui_stop = ui.clone();
+    let state_stop = state.clone();
+    add(
+        "stop-build",
+        Box::new(move || match state_stop.borrow_mut().build_job.take() {
+            Some(job) => {
+                job.cancel();
+                ui_stop.compile_progress.set_visible(false);
+                panels::set_status(&ui_stop.statusbar, "Build cancelled");
+            }
+            None => panels::set_status(&ui_stop.statusbar, "No build running"),
+        }),
+    );
+
+    let ui_prof = ui.clone();
+    let state_prof = state.clone();
+    add(
+        "profile",
+        Box::new(move || {
+            let exe = state_prof
+                .borrow()
+                .project
+                .as_ref()
+                .map(|p| p.executable_path());
+            let Some(exe) = exe else {
+                panels::show_info(&ui_prof.window, "Profile", "Open a project first.");
+                return;
+            };
+            let dir = exe
+                .parent()
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            match std::process::Command::new("gprof")
+                .arg(exe.file_name().unwrap_or_default())
+                .current_dir(&dir)
+                .output()
+            {
+                Ok(out) => {
+                    let text = String::from_utf8_lossy(&out.stdout).to_string();
+                    *ui_prof.profile_output.borrow_mut() = text.clone();
+                    ui_prof.output_panel.append("gprof profile analysis:");
+                    for line in text.lines() {
+                        ui_prof.output_panel.append(line);
+                    }
+                    panels::set_status(&ui_prof.statusbar, "Profiling done");
+                }
+                Err(e) => panels::show_error(&ui_prof.window, "Profile", &format!("gprof: {e}")),
+            }
+        }),
+    );
+
+    let ui_pinfo = ui.clone();
+    add(
+        "profiling-info",
+        Box::new(move || {
+            let text = ui_pinfo.profile_output.borrow().clone();
+            if text.is_empty() {
+                panels::show_info(
+                    &ui_pinfo.window,
+                    "Profiling Info",
+                    "No profiling information yet. Run Profile first.",
+                );
+            } else {
+                panels::show_info(&ui_pinfo.window, "Profiling Info", &text);
+            }
+        }),
+    );
+
     // --- View: panel visibility toggles -----------------------------------
     let macro_toggles: &[(&str, PanelToggle)] = &[
         ("toggle-project-manager", |ui, v| ui.side_box.set_visible(v)),
@@ -1601,6 +1690,8 @@ fn build_toolbar(state: &Rc<RefCell<AppState>>) -> (gtk::Box, Vec<(String, gtk::
             button("document-save", "Save", "win.save"),
             button("document-save-all", "Save all", "win.save-all"),
             button("window-close", "Close", "win.close-tab"),
+            button("edit-clear-all-symbolic", "Close all", "win.close-all-tabs"),
+            button("document-print-symbolic", "Print", "win.print"),
         ],
     );
     group(
@@ -1611,16 +1702,29 @@ fn build_toolbar(state: &Rc<RefCell<AppState>>) -> (gtk::Box, Vec<(String, gtk::
             button("system-run-symbolic", "Compile and run", "win.compile-run"),
             button("view-refresh", "Rebuild all", "win.rebuild"),
             button("debug-run", "Debug", "win.debug"),
+            button("process-stop-symbolic", "Stop", "win.stop-build"),
+            button("applications-system-symbolic", "Profile", "win.profile"),
+            button(
+                "dialog-information-symbolic",
+                "Profiling Info",
+                "win.profiling-info",
+            ),
         ],
     );
     group(
         "Project",
         vec![
-            button("list-add", "Add file to project", "win.add-file"),
+            button("document-new-symbolic", "New unit", "win.new-unit"),
+            button("list-add-symbolic", "Add file to project", "win.add-file"),
             button(
-                "view-list-symbolic",
-                "Project manager",
-                "win.toggle-project-manager",
+                "list-remove-symbolic",
+                "Remove file from project",
+                "win.remove-file",
+            ),
+            button(
+                "preferences-system-symbolic",
+                "Project options",
+                "win.project-options",
             ),
         ],
     );
@@ -1629,9 +1733,6 @@ fn build_toolbar(state: &Rc<RefCell<AppState>>) -> (gtk::Box, Vec<(String, gtk::
         vec![
             button("edit-undo", "Undo", "win.undo"),
             button("edit-redo", "Redo", "win.redo"),
-            button("edit-cut", "Cut", "win.cut"),
-            button("edit-copy", "Copy", "win.copy"),
-            button("edit-paste", "Paste", "win.paste"),
         ],
     );
     group(
@@ -1639,22 +1740,40 @@ fn build_toolbar(state: &Rc<RefCell<AppState>>) -> (gtk::Box, Vec<(String, gtk::
         vec![
             button("edit-find", "Find", "win.find"),
             button("edit-replace", "Replace", "win.replace"),
-            button(
-                "system-search-symbolic",
-                "Find in files",
-                "win.find-in-files",
-            ),
+            button("go-next-symbolic", "Find next", "win.find-next"),
             button("go-jump", "Go to line", "win.goto-line"),
         ],
     );
-    group(
-        "Specials",
-        vec![
-            button("starred-symbolic", "Toggle bookmark", "win.toggle-bookmark"),
-            button("format-indent-more-symbolic", "Indent", "win.indent"),
-            button("format-indent-less-symbolic", "Unindent", "win.unindent"),
-        ],
+
+    // The Specials panel mixes plain buttons with a menu button (the
+    // original's Insert button opens a snippet menu), so it is assembled by
+    // hand instead of through the `group` helper.
+    let insert = gtk::MenuButton::new();
+    insert.set_tooltip_text(Some("Insert"));
+    insert.set_icon_name("insert-link-symbolic");
+    let insert_menu = gio::Menu::new();
+    insert_menu.append(Some("Insert _Date"), Some("win.insert-date"));
+    insert_menu.append(
+        Some("Insert Comment _Header"),
+        Some("win.insert-comment-header"),
     );
+    insert.set_menu_model(Some(&insert_menu));
+    let specials = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    specials.set_margin_end(4);
+    specials.append(&insert);
+    specials.append(&button(
+        "starred-symbolic",
+        "Toggle bookmark",
+        "win.toggle-bookmark",
+    ));
+    specials.append(&button(
+        "bookmark-new-symbolic",
+        "Go to bookmark",
+        "win.edit-goto-bookmark",
+    ));
+    toolbar.append(&specials);
+    toolbar.append(&gtk::Separator::new(gtk::Orientation::Vertical));
+    panels.push(("Specials".to_string(), specials));
 
     // Compiler combo: the toolchain sets found on PATH, like the original's
     // compiler-set dropdown. Switching writes the choice into the config.
@@ -1833,6 +1952,7 @@ fn attach_cursor_field(editor: &Rc<Editor>, ui: &Rc<Ui>) {
 
 /// Opens `path` in the editor, reusing an already open tab.
 fn open_file(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, path: &Path) {
+    crate::welcome::dismiss(ui);
     let index = Rc::clone(&state.borrow().index);
     let editor = Editor::new(path, index);
     attach_cursor_field(&editor, ui);
@@ -1869,6 +1989,7 @@ fn open_file(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, path: &Path) {
 /// Opens a new in-memory editor tab, like Dev-C++'s "New Source" before the
 /// first save. The path is empty until Save As picks one.
 fn open_new_editor(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
+    crate::welcome::dismiss(ui);
     let index = Rc::clone(&state.borrow().index);
     let editor = Editor::new(Path::new(""), index);
     attach_cursor_field(&editor, ui);
@@ -2362,13 +2483,12 @@ fn create_project_from_wizard(
         Ok(dev_path) => match Project::load(&dev_path) {
             Ok(project) => {
                 ui.project_panel.set_project(&project);
-                let symbol_index = index_for(&project);
+                let symbol_index = parse_project_status(ui, &project);
                 ui.class_panel.set_index(&symbol_index);
                 *state.borrow_mut().index.borrow_mut() = symbol_index;
                 state.borrow_mut().project = Some(project);
                 refresh_todo(ui, state);
                 remember_project(ui, state, &dev_path);
-                panels::set_status(&ui.statusbar, "Project created");
                 dialog.close();
                 open_project_sources(ui, state);
             }
@@ -2477,13 +2597,12 @@ fn action_open_now(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
                         match Project::load(&path) {
                             Ok(project) => {
                                 ui.project_panel.set_project(&project);
-                                let index = index_for(&project);
+                                let index = parse_project_status(&ui, &project);
                                 ui.class_panel.set_index(&index);
                                 *state.borrow_mut().index.borrow_mut() = index;
                                 state.borrow_mut().project = Some(project);
                                 refresh_todo(&ui, &state);
                                 remember_project(&ui, &state, &path);
-                                panels::set_status(&ui.statusbar, "Project opened");
                                 open_project_sources(&ui, &state);
                             }
                             Err(e) => {
@@ -2596,6 +2715,23 @@ fn index_for(project: &Project) -> SymbolIndex {
     SymbolIndex::build(&files)
 }
 
+/// Indexes the project and reports the parse time in the status bar; the
+/// original shows "Done parsing in N seconds" after loading a project, so the
+/// clone reports the same instead of a generic "Project opened".
+fn parse_project_status(ui: &Rc<Ui>, project: &Project) -> SymbolIndex {
+    let started = std::time::Instant::now();
+    let index = index_for(project);
+    let secs = started.elapsed().as_secs();
+    panels::set_status(
+        &ui.statusbar,
+        &format!(
+            "Done parsing in {secs} second{}",
+            if secs == 1 { "" } else { "s" }
+        ),
+    );
+    index
+}
+
 /// Scans the project's units for to-do markers, in file order.
 ///
 /// Dev-C++ refreshes this list when a project opens and on demand; a unit
@@ -2623,10 +2759,22 @@ fn refresh_todo(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
         .map(todo_entries)
         .unwrap_or_default();
     ui.todo_panel.set_entries(&entries);
-    if entries.is_empty() {
+}
+
+/// Status-bar message for the explicit "Refresh To-Do List" action. Kept out
+/// of `refresh_todo` so that opening a project — which also refreshes the
+/// list — leaves the "Done parsing in N seconds" message the original shows.
+fn todo_status(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
+    let count = state
+        .borrow()
+        .project
+        .as_ref()
+        .map(|project| todo_entries(project).len())
+        .unwrap_or(0);
+    if count == 0 {
         panels::set_status(&ui.statusbar, "No to-do markers in this project");
     } else {
-        panels::set_status(&ui.statusbar, &format!("{} to-do marker(s)", entries.len()));
+        panels::set_status(&ui.statusbar, &format!("{count} to-do marker(s)"));
     }
 }
 

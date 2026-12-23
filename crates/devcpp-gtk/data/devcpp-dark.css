@@ -88,6 +88,16 @@ notebook > header > tabs > tab:hover {
   background-color: #3e3e42;
 }
 
+/* --- Welcome page logo --------------------------------------------------- */
+.devcpp-logo {
+  background-color: #2d5da8;
+  color: #ffffff;
+  font-size: 32px;
+  font-weight: 800;
+  border-radius: 14px;
+  padding: 10px 24px;
+}
+
 /* --- Editor -------------------------------------------------------------- */
 textview,
 textview text {
