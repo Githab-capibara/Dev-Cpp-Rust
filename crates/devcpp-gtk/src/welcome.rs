@@ -34,25 +34,34 @@ const HOTKEYS: [(&str, &str); 6] = [
 pub fn show(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     if let Some(page) = ui.welcome_page.borrow().clone() {
         page.set_visible(true);
-        let position = ui.notebook.page(&page).position();
-        ui.notebook.set_current_page(Some(position as u32));
+        if ui.welcome_position.get() < 0 {
+            ui.notebook
+                .append_page(&page, Some(&gtk::Label::new(Some("Welcome"))));
+            ui.welcome_position.set(ui.notebook.page(&page).position());
+        }
+        ui.notebook
+            .set_current_page(Some(ui.welcome_position.get() as u32));
         return;
     }
     let page = build(ui, state);
     ui.notebook
         .append_page(&page, Some(&gtk::Label::new(Some("Welcome"))));
-    let position = ui.notebook.page(&page).position();
-    ui.notebook.set_current_page(Some(position as u32));
+    ui.welcome_position.set(ui.notebook.page(&page).position());
+    ui.notebook
+        .set_current_page(Some(ui.welcome_position.get() as u32));
     *ui.welcome_page.borrow_mut() = Some(page);
 }
 
 /// Drops the welcome page once a file or project takes over the window.
 ///
-/// gtk4-rs exposes no `Notebook::remove`, so the page is hidden instead: an
-/// invisible page contributes neither tab nor pixels.
+/// The page leaves the notebook entirely: page indices map 1:1 onto
+/// `AppState::editors`, so a page that merely hides at index 0 would shift
+/// every editor lookup — and every close-tab removal — by one.
 pub fn dismiss(ui: &Rc<Ui>) {
-    if let Some(page) = ui.welcome_page.borrow().clone() {
-        page.set_visible(false);
+    let position = ui.welcome_position.get();
+    if position >= 0 {
+        ui.notebook.remove_page(Some(position as u32));
+        ui.welcome_position.set(-1);
     }
 }
 

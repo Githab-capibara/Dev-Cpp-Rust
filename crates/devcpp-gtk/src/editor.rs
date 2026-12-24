@@ -26,6 +26,39 @@ type CursorHook = Box<dyn Fn(u32, u32)>;
 /// The registered caret observers of an editor.
 type CursorHooks = RefCell<Vec<CursorHook>>;
 
+/// Completion behaviour knobs applied from Editor Options → Completion.
+///
+/// They gate the automatic popups; `Ctrl+Space` stays a manual request that
+/// always shows whatever the index has.
+#[derive(Debug, Clone)]
+pub struct CompletionPrefs {
+    /// Automatic popups are enabled at all.
+    pub enabled: bool,
+    /// The popup follows a `.` member access.
+    pub trigger_dot: bool,
+    /// The popup follows a `->` member access.
+    pub trigger_arrow: bool,
+    /// The popup only appears once the typed prefix reaches this length.
+    pub min_chars: u16,
+    /// Candidates come from the project symbol index.
+    pub symbol_index: bool,
+    /// Prefix matching against the index is case sensitive.
+    pub case_sensitive: bool,
+}
+
+impl Default for CompletionPrefs {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            trigger_dot: true,
+            trigger_arrow: true,
+            min_chars: 2,
+            symbol_index: true,
+            case_sensitive: false,
+        }
+    }
+}
+
 /// A single open source file.
 pub struct Editor {
     /// The notebook page widget.
@@ -45,6 +78,8 @@ pub struct Editor {
     completion_list: gtk::ListBox,
     candidates: Rc<RefCell<Vec<CompletionCandidate>>>,
     index: Rc<RefCell<SymbolIndex>>,
+    /// Completion behaviour knobs, refreshed by `apply_editor_config`.
+    prefs: Rc<RefCell<CompletionPrefs>>,
     /// The find/replace bar shown above the view.
     find_bar: gtk::Box,
     find_entry: gtk::Entry,
@@ -193,6 +228,7 @@ impl Editor {
             completion_list,
             candidates: Rc::new(RefCell::new(Vec::new())),
             index,
+            prefs: Rc::new(RefCell::new(CompletionPrefs::default())),
             find_bar,
             find_entry,
             find_info,
@@ -797,6 +833,11 @@ impl Editor {
         self.insert_at_cursor(out.trim_end());
     }
 
+    /// Inserts a snippet's code at the cursor (Edit → Insert Snippet).
+    pub fn insert_snippet(&self, code: &str) {
+        self.insert_at_cursor(code);
+    }
+
     /// Selects the whole lines `first..=last` (1-based), spanning their newlines.
     ///
     /// Dev-C++'s block operations act on the selection, so a test has to be
@@ -868,7 +909,7 @@ impl Editor {
     /// Computes the candidates for the current cursor position.
     #[must_use]
     pub fn current_candidates(&self) -> Vec<CompletionCandidate> {
-        completion_candidates(&self.buffer, &self.index)
+        completion_candidates(&self.buffer, &self.index, &self.prefs.borrow())
     }
 
     /// Shows the completion popup at the cursor.
@@ -1050,20 +1091,22 @@ impl Editor {
         let list = me.completion_list.clone();
         let candidates = Rc::clone(&me.candidates);
         let index = Rc::clone(&me.index);
+        let prefs = Rc::clone(&me.prefs);
         me.buffer.connect_changed(move |_| {
             let view = view.clone();
             let popover = popover.clone();
             let list = list.clone();
             let candidates = Rc::clone(&candidates);
             let index = Rc::clone(&index);
+            let prefs = Rc::clone(&prefs);
             glib::idle_add_local_once(move || {
-                if !cursor_follows_member_access(&view) {
+                if !completion_trigger(&view, &prefs.borrow()) {
                     return;
                 }
                 let Some(buffer) = view.buffer().downcast::<sourceview::Buffer>().ok() else {
                     return;
                 };
-                let found = completion_candidates(&buffer, &index);
+                let found = completion_candidates(&buffer, &index, &prefs.borrow());
                 if found.is_empty() {
                     popover.popdown();
                     return;
@@ -1477,6 +1520,14 @@ impl Editor {
             sourceview::BackgroundPatternType::None
         });
         buffer.set_highlight_matching_brackets(cfg.brace_matching);
+        *self.prefs.borrow_mut() = CompletionPrefs {
+            enabled: cfg.completion_enabled,
+            trigger_dot: cfg.completion_trigger_dot,
+            trigger_arrow: cfg.completion_trigger_arrow,
+            min_chars: cfg.completion_min_chars,
+            symbol_index: cfg.symbol_completion,
+            case_sensitive: cfg.completion_case_sensitive,
+        };
         // The bundled `devcpp-dark` scheme is the parity default; a config
         // with an explicit scheme name overrides it.
         let scheme_id = if cfg.style_scheme.is_empty() {
@@ -1512,9 +1563,13 @@ impl Editor {
 }
 
 /// Computes completion candidates for the current cursor position of `buffer`.
+///
+/// `min_chars` suppresses popups on a one-letter prefix; `case_sensitive`
+/// tightens the engine's case-insensitive prefix match to a literal prefix.
 fn completion_candidates(
     buffer: &sourceview::Buffer,
     index: &Rc<RefCell<SymbolIndex>>,
+    prefs: &CompletionPrefs,
 ) -> Vec<CompletionCandidate> {
     let iter = buffer.iter_at_mark(&buffer.get_insert());
     let offset = iter.offset().max(0) as usize;
@@ -1522,7 +1577,14 @@ fn completion_candidates(
         .text(&buffer.start_iter(), &buffer.end_iter(), false)
         .to_string();
     let ctx = completion::context_at(&text, offset, true);
-    completion::candidates(&index.borrow(), &ctx)
+    let mut found = completion::candidates(&index.borrow(), &ctx);
+    if u16::try_from(ctx.prefix.chars().count()).unwrap_or(u16::MAX) < prefs.min_chars {
+        found.clear();
+    }
+    if prefs.case_sensitive {
+        found.retain(|candidate| candidate.name.starts_with(&ctx.prefix));
+    }
+    found
 }
 
 /// Rebuilds the completion list rows.
@@ -1548,8 +1610,15 @@ fn refill_completion_list(list: &gtk::ListBox, candidates: &[CompletionCandidate
     }
 }
 
-/// Whether the cursor sits right after `.` or `->`.
-fn cursor_follows_member_access(view: &sourceview::View) -> bool {
+/// Whether the caret sits behind a completion trigger the user enabled.
+///
+/// `.` and `->` are the two member-access suffixes Dev-C++ pops up after;
+/// the Completion tab of Editor Options decides which of them fires, and the
+/// master switch plus the symbol-index toggle disable popups entirely.
+fn completion_trigger(view: &sourceview::View, prefs: &CompletionPrefs) -> bool {
+    if !prefs.enabled || !prefs.symbol_index {
+        return false;
+    }
     let Some(buffer) = view.buffer().downcast::<sourceview::Buffer>().ok() else {
         return false;
     };
@@ -1558,7 +1627,13 @@ fn cursor_follows_member_access(view: &sourceview::View) -> bool {
         return false;
     };
     let before = buffer.text(&line_start, &iter, false).to_string();
-    before.ends_with('.') || before.ends_with("->")
+    if before.ends_with('.') {
+        prefs.trigger_dot
+    } else if before.ends_with("->") {
+        prefs.trigger_arrow
+    } else {
+        false
+    }
 }
 
 /// Shows the completion popup under the cursor.

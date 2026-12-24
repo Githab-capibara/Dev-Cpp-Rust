@@ -368,6 +368,7 @@ fn build_ui(app: &gtk::Application) {
         compile_progress,
         profile_output: RefCell::new(String::new()),
         welcome_page: RefCell::new(None),
+        welcome_position: std::cell::Cell::new(-1),
         toolbar_panels,
         mode_field,
         status_row,
@@ -414,6 +415,20 @@ fn build_ui(app: &gtk::Application) {
         *slot.borrow_mut() = Some((Rc::clone(&ui), Rc::clone(&state)));
     });
     ui.window.present();
+
+    // Dev hook: `DEVCP_OPEN_ACTION=editor-config` activates a `win.` action
+    // once right after startup, so dialogs can be verified by screenshot
+    // without a pointer — Hyprland has no click injection and GTK 4.24 does
+    // not export window actions over D-Bus in this environment.
+    if let Ok(action) = std::env::var("DEVCP_OPEN_ACTION") {
+        if !action.is_empty() {
+            let window = ui.window.clone();
+            glib::timeout_add_local_once(std::time::Duration::from_millis(400), move || {
+                gtk::prelude::WidgetExt::activate_action(&window, &format!("win.{action}"), None)
+                    .ok();
+            });
+        }
+    }
 }
 
 /// Window-level keys: Escape closes an open find/replace bar first.
@@ -472,6 +487,10 @@ pub(crate) struct Ui {
     profile_output: RefCell<String>,
     /// The WELCOME start page, while it is in front of the editor.
     pub(crate) welcome_page: RefCell<Option<gtk::Box>>,
+    /// Notebook position of `welcome_page`, or -1 once `dismiss` removed it.
+    /// Notebook page indices map 1:1 onto `AppState::editors`, so the page
+    /// must leave the notebook entirely, not merely hide.
+    pub(crate) welcome_position: std::cell::Cell<i32>,
     /// Toolbar panel boxes by name, for the View → Toolbars checkboxes.
     toolbar_panels: Vec<(String, gtk::Box)>,
     /// Insert/Overwrite indicator.
@@ -1613,6 +1632,7 @@ fn install_menu(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
         Some("Insert Comment _Header"),
         Some("win.insert-comment-header"),
     );
+    append_snippet_menu(&edit_menu, ui, state);
     edit_menu.append(Some("Complete _Code"), Some("win.complete"));
     edit_menu.append_item(&gio::MenuItem::new(None, Some("separator")));
     // Dev-C++ files these under Edit → Bookmarks (F2 / Shift+F2), and keeps
@@ -1675,7 +1695,6 @@ fn install_menu(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     // Dev-C++'s View → To-Do opens the panel; the list itself refreshes on
     // demand, because no file watcher tells us a TODO was typed.
     view_menu.append(Some("Refresh _To-Do List"), Some("win.refresh-todo"));
-    view_menu.append(Some("Editor Con_figuration…"), Some("win.editor-config"));
     menu.append_submenu(Some("_View"), &view_menu);
 
     // --- Project -----------------------------------------------------------
@@ -1750,6 +1769,9 @@ fn install_menu(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     }
     tools_menu.append(Some("_Compiler Options…"), Some("win.compiler-options"));
     tools_menu.append(Some("_Environment Options…"), Some("win.env-options"));
+    // The original keeps the editor settings under Tools → Editor Options;
+    // the clone had parked it in View as "Editor Configuration…".
+    tools_menu.append(Some("_Editor Options…"), Some("win.editor-config"));
     tools_menu.append(Some("_Format Source"), Some("win.format"));
     tools_menu.append(Some("_Toolchain…"), Some("win.tools"));
     tools_menu.append(Some("_Configure Tools…"), Some("win.configure-tools"));
@@ -4408,148 +4430,804 @@ fn relative_to(path: &Path, project_file: &Path) -> String {
 ///
 /// Every control here maps to a field consumed by
 /// `Editor::apply_editor_config` or by the save/autosave path.
+/// Edit → Insert Snippet (and the toolbar Insert panel): one row per
+/// configured snippet, backed by positional `insert-snippet.<n>` actions.
+///
+/// Called from `install_menu`, which re-runs after the Snippets tab saves, so
+/// stale positional actions from a shorter list are removed first.
+fn append_snippet_menu(menu: &gio::Menu, ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
+    let snippets = state.borrow().config.editor.snippets.clone();
+    if snippets.is_empty() {
+        menu.append(Some("Insert Snippet"), None);
+        return;
+    }
+    let sub = gio::Menu::new();
+    for (index, snippet) in snippets.iter().enumerate() {
+        sub.append(
+            Some(&snippet.name),
+            Some(&format!("win.insert-snippet.{index}")),
+        );
+    }
+    menu.append_submenu(Some("Insert S_nippet"), &sub);
+    for index in 0..64 {
+        ui.action_group
+            .remove_action(&format!("insert-snippet.{index}"));
+    }
+    for (index, snippet) in snippets.iter().enumerate() {
+        let code = snippet.code.clone();
+        let action = gio::SimpleAction::new(&format!("insert-snippet.{index}"), None);
+        let ui_snip = ui.clone();
+        let state_snip = state.clone();
+        action.connect_activate(move |_, _| {
+            if let Some(editor) = current_editor(&ui_snip, &state_snip) {
+                editor.insert_snippet(&code);
+            }
+        });
+        ui.action_group.add_action(&action);
+    }
+}
+
+/// Parses `#rrggbb` into a `gdk::RGBA`; malformed colours fall back to grey.
+fn hex_to_rgba(hex: &str) -> gdk::RGBA {
+    let value = u64::from_str_radix(hex.trim_start_matches('#'), 16).unwrap_or(0xd4d4d4);
+    gdk::RGBA::new(
+        ((value >> 16) & 0xff) as f32 / 255.0,
+        ((value >> 8) & 0xff) as f32 / 255.0,
+        (value & 0xff) as f32 / 255.0,
+        1.0,
+    )
+}
+
+/// 12pt margins around every tab page of the options dialogs.
+fn margins(widget: &impl gtk::prelude::WidgetExt) {
+    widget.set_margin_top(12);
+    widget.set_margin_bottom(12);
+    widget.set_margin_start(12);
+    widget.set_margin_end(12);
+}
+
+/// Tools → Editor Options: the six-tab settings dialog of the original
+/// `TEditorOptFrm` — General, Fonts, Colors, Snippets, Completion, Autosave.
 fn show_editor_config_dialog(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     let cfg = state.borrow().config.editor.clone();
     let dialog = gtk::Window::builder()
-        .title("Editor options")
+        .title("Editor Options")
         .transient_for(&ui.window)
         .modal(true)
-        .default_width(420)
+        .default_width(720)
+        .default_height(560)
         .build();
     panels::esc_close(&dialog);
-    let grid = gtk::Grid::builder()
-        .row_spacing(8)
+    let notebook = gtk::Notebook::new();
+    notebook.set_vexpand(true);
+
+    // --- General -------------------------------------------------------------
+    let general = gtk::Grid::builder()
+        .row_spacing(6)
         .column_spacing(12)
         .build();
-    let tab = gtk::CheckButton::with_label("Insert spaces instead of tabs");
-    tab.set_active(cfg.insert_spaces);
-    let wrap = gtk::CheckButton::with_label("Word wrap");
-    wrap.set_active(cfg.word_wrap);
-    let ws = gtk::CheckButton::with_label("Show whitespace");
-    ws.set_active(cfg.show_whitespace);
-    let numbers = gtk::CheckButton::with_label("Show line numbers");
-    numbers.set_active(cfg.show_line_numbers);
-    let auto = gtk::CheckButton::with_label("Auto save");
-    auto.set_active(cfg.autosave_enabled);
-    let margin = gtk::CheckButton::with_label("Show right margin");
-    margin.set_active(cfg.right_margin_visible);
-    let smart = gtk::CheckButton::with_label("Smart home/end");
-    smart.set_active(cfg.smart_home_end);
-    let braces = gtk::CheckButton::with_label("Highlight matching braces");
-    braces.set_active(cfg.brace_matching);
-    let trim = gtk::CheckButton::with_label("Trim trailing whitespace on save");
-    trim.set_active(cfg.trailing_ws_trim);
-    let autosave = gtk::SpinButton::with_range(1.0, 3600.0, 1.0);
-    autosave.set_value(cfg.autosave_interval as f64);
-    let margin_column = gtk::SpinButton::with_range(0.0, 500.0, 1.0);
-    margin_column.set_value(cfg.right_margin_position as f64);
-    let font_family = gtk::Entry::builder().text(&cfg.font_family).build();
-    let font_size = gtk::SpinButton::with_range(6.0, 48.0, 1.0);
-    font_size.set_value(f64::from(cfg.font_size));
-    let tab_width = gtk::SpinButton::with_range(1.0, 16.0, 1.0);
-    tab_width.set_value(f64::from(cfg.tab_width));
-    let indent_width = gtk::SpinButton::with_range(1.0, 16.0, 1.0);
-    indent_width.set_value(f64::from(cfg.indent_width));
-    let current_line = gtk::CheckButton::with_label("Highlight current line");
-    current_line.set_active(cfg.highlight_current_line);
-    let auto_indent = gtk::CheckButton::with_label("Auto indent");
-    auto_indent.set_active(cfg.auto_indent);
-    let backups = gtk::CheckButton::with_label("Keep backups on save");
-    backups.set_active(cfg.backup_enabled);
-    let backup_count = gtk::SpinButton::with_range(0.0, 20.0, 1.0);
-    backup_count.set_value(f64::from(cfg.backup_count));
-    for (row, w) in [
-        &tab,
-        &wrap,
-        &ws,
-        &numbers,
-        &auto,
-        &margin,
-        &smart,
-        &braces,
-        &trim,
-        &current_line,
-        &auto_indent,
-        &backups,
+    margins(&general);
+    let cb_insert_spaces = gtk::CheckButton::with_label("Insert spaces instead of tabs");
+    cb_insert_spaces.set_active(cfg.insert_spaces);
+    let cb_word_wrap = gtk::CheckButton::with_label("Word wrap");
+    cb_word_wrap.set_active(cfg.word_wrap);
+    let cb_whitespace = gtk::CheckButton::with_label("Show whitespace");
+    cb_whitespace.set_active(cfg.show_whitespace);
+    let cb_numbers = gtk::CheckButton::with_label("Show line numbers");
+    cb_numbers.set_active(cfg.show_line_numbers);
+    let cb_margin = gtk::CheckButton::with_label("Show right margin");
+    cb_margin.set_active(cfg.right_margin_visible);
+    let cb_smart = gtk::CheckButton::with_label("Smart home/end");
+    cb_smart.set_active(cfg.smart_home_end);
+    let cb_braces = gtk::CheckButton::with_label("Highlight matching braces");
+    cb_braces.set_active(cfg.brace_matching);
+    let cb_trim = gtk::CheckButton::with_label("Trim trailing whitespace on save");
+    cb_trim.set_active(cfg.trailing_ws_trim);
+    let cb_current_line = gtk::CheckButton::with_label("Highlight current line");
+    cb_current_line.set_active(cfg.highlight_current_line);
+    let cb_auto_indent = gtk::CheckButton::with_label("Auto indent");
+    cb_auto_indent.set_active(cfg.auto_indent);
+    let cb_matching_symbols = gtk::CheckButton::with_label("Highlight matching symbols");
+    cb_matching_symbols.set_active(cfg.highlight_matching_symbols);
+    let cb_caret_past_eol = gtk::CheckButton::with_label("Caret past end of line");
+    cb_caret_past_eol.set_active(cfg.caret_past_eol);
+    for (row, check) in [
+        &cb_insert_spaces,
+        &cb_word_wrap,
+        &cb_whitespace,
+        &cb_numbers,
+        &cb_margin,
+        &cb_smart,
+        &cb_braces,
+        &cb_trim,
+        &cb_current_line,
+        &cb_auto_indent,
+        &cb_matching_symbols,
+        &cb_caret_past_eol,
     ]
     .iter()
     .enumerate()
     {
-        grid.attach(*w, 0, row as i32, 1, 1);
+        general.attach(*check, 0, row as i32, 1, 1);
     }
-    // Dev-C++ labels these two "Auto save interval (seconds)" and "Margin
-    // position", right of the toggles they belong to.
-    grid.attach(
-        &gtk::Label::new(Some("Auto save interval (s) =")),
+    let tab_width = gtk::SpinButton::with_range(1.0, 16.0, 1.0);
+    tab_width.set_value(f64::from(cfg.tab_width));
+    let indent_width = gtk::SpinButton::with_range(1.0, 16.0, 1.0);
+    indent_width.set_value(f64::from(cfg.indent_width));
+    let margin_column = gtk::SpinButton::with_range(0.0, 500.0, 1.0);
+    margin_column.set_value(f64::from(cfg.right_margin_position));
+    general.attach(
+        &gtk::Label::builder()
+            .xalign(0.0)
+            .label("Tab width =")
+            .build(),
         1,
-        4,
+        0,
         1,
         1,
     );
-    grid.attach(&autosave, 2, 4, 1, 1);
-    grid.attach(&gtk::Label::new(Some("Right margin column =")), 1, 5, 1, 1);
-    grid.attach(&margin_column, 2, 5, 1, 1);
-    grid.attach(&gtk::Label::new(Some("Font family =")), 1, 11, 1, 1);
-    grid.attach(&font_family, 2, 11, 1, 1);
-    grid.attach(&gtk::Label::new(Some("Font size (pt) =")), 1, 12, 1, 1);
-    grid.attach(&font_size, 2, 12, 1, 1);
-    grid.attach(&gtk::Label::new(Some("Tab width =")), 1, 13, 1, 1);
-    grid.attach(&tab_width, 2, 13, 1, 1);
-    grid.attach(&gtk::Label::new(Some("Indent width =")), 1, 14, 1, 1);
-    grid.attach(&indent_width, 2, 14, 1, 1);
-    grid.attach(&gtk::Label::new(Some("Backup count =")), 1, 15, 1, 1);
-    grid.attach(&backup_count, 2, 15, 1, 1);
+    general.attach(&tab_width, 2, 0, 1, 1);
+    general.attach(
+        &gtk::Label::builder()
+            .xalign(0.0)
+            .label("Indent width =")
+            .build(),
+        1,
+        1,
+        1,
+        1,
+    );
+    general.attach(&indent_width, 2, 1, 1, 1);
+    general.attach(
+        &gtk::Label::builder()
+            .xalign(0.0)
+            .label("Right margin column =")
+            .build(),
+        1,
+        2,
+        1,
+        1,
+    );
+    general.attach(&margin_column, 2, 2, 1, 1);
+    notebook.append_page(&general, Some(&gtk::Label::new(Some("General"))));
 
-    let buttons = gtk::Box::builder()
+    // --- Fonts -----------------------------------------------------------------
+    let fonts = gtk::Grid::builder()
+        .row_spacing(10)
+        .column_spacing(12)
+        .build();
+    margins(&fonts);
+    let font_family = gtk::Entry::builder().text(&cfg.font_family).build();
+    let font_size = gtk::SpinButton::with_range(6.0, 48.0, 1.0);
+    font_size.set_value(f64::from(cfg.font_size));
+    let font_preview = gtk::Label::builder()
+        .xalign(0.0)
+        .selectable(false)
+        .wrap(true)
+        .build();
+    fonts.attach(
+        &gtk::Label::builder()
+            .xalign(0.0)
+            .label("Font family =")
+            .build(),
+        0,
+        0,
+        1,
+        1,
+    );
+    fonts.attach(&font_family, 1, 0, 1, 1);
+    fonts.attach(
+        &gtk::Label::builder()
+            .xalign(0.0)
+            .label("Font size (pt) =")
+            .build(),
+        0,
+        1,
+        1,
+        1,
+    );
+    fonts.attach(&font_size, 1, 1, 1, 1);
+    fonts.attach(
+        &gtk::Label::builder().xalign(0.0).label("Preview =").build(),
+        0,
+        2,
+        1,
+        1,
+    );
+    fonts.attach(&font_preview, 1, 2, 1, 1);
+    let update_font_preview: Rc<dyn Fn()> = Rc::new({
+        let label = font_preview.clone();
+        let family = font_family.clone();
+        let size = font_size.clone();
+        move || {
+            label.set_markup(&format!(
+                "<span font=\"{} {}\">int main() {{ return 0; }}  // preview</span>",
+                family.text(),
+                size.value() as i32,
+            ));
+        }
+    });
+    update_font_preview();
+    font_family.connect_changed({
+        let update = Rc::clone(&update_font_preview);
+        move |_| update()
+    });
+    font_size.connect_value_changed({
+        let update = Rc::clone(&update_font_preview);
+        move |_| update()
+    });
+    notebook.append_page(&fonts, Some(&gtk::Label::new(Some("Fonts"))));
+
+    // --- Colors ------------------------------------------------------------------
+    let colors_page = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(16)
+        .build();
+    margins(&colors_page);
+    let bundled = devcpp_core::scheme::parse_style_colors(crate::theme::bundled_scheme());
+    let color_grid = gtk::Grid::builder()
+        .row_spacing(6)
+        .column_spacing(12)
+        .build();
+    let mut colors: Vec<String> = Vec::new();
+    let mut color_buttons: Vec<gtk::ColorDialogButton> = Vec::new();
+    for (row, (label, style)) in devcpp_core::scheme::SYNTAX_ELEMENTS.iter().enumerate() {
+        color_grid.attach(
+            &gtk::Label::builder().xalign(0.0).label(*label).build(),
+            0,
+            row as i32,
+            1,
+            1,
+        );
+        let initial = cfg
+            .style_colors
+            .get(*style)
+            .cloned()
+            .or_else(|| bundled.get(*style).cloned())
+            .unwrap_or_else(|| "#d4d4d4".to_string());
+        colors.push(initial.clone());
+        let button = gtk::ColorDialogButton::new(None);
+        button.set_rgba(&hex_to_rgba(&initial));
+        color_grid.attach(&button, 1, row as i32, 1, 1);
+        color_buttons.push(button);
+    }
+    let colors = Rc::new(RefCell::new(colors));
+    let color_scroll = gtk::ScrolledWindow::new();
+    color_scroll.set_child(Some(&color_grid));
+    // Without a floor the box squeezes the scroller to a sliver and clips
+    // the colour buttons out of sight (the preview's size request wins).
+    color_scroll.set_propagate_natural_width(true);
+    color_scroll.set_propagate_natural_height(true);
+    color_scroll.set_min_content_width(260);
+    color_scroll.set_vexpand(true);
+
+    let preview_buffer = sourceview::Buffer::new(None);
+    if let Some(language) = sourceview::LanguageManager::default().language("cpp") {
+        preview_buffer.set_language(Some(&language));
+    }
+    preview_buffer.set_text(
+        "// Live preview — pick a colour and watch this repaint.\n\
+         #include <cstdio>\n\
+         \n\
+         int main() {\n\
+         \tconst char* name = \"Dev-C++\";\n\
+         \tint value = 42;\n\
+         \tstd::printf(\"%s: %d\\n\", name, value);\n\
+         \treturn 0;\n\
+         }\n",
+    );
+    let preview = sourceview::View::with_buffer(&preview_buffer);
+    preview.set_show_line_numbers(false);
+    preview.set_size_request(340, 240);
+    let preview_frame = gtk::Frame::new(Some("Preview"));
+    preview_frame.set_child(Some(&preview));
+    preview_frame.set_vexpand(true);
+
+    let rebuild_preview: Rc<dyn Fn()> = Rc::new({
+        let colors = Rc::clone(&colors);
+        let buffer = preview_buffer.clone();
+        move || {
+            let mut overrides = std::collections::BTreeMap::new();
+            for ((_, style), color) in devcpp_core::scheme::SYNTAX_ELEMENTS
+                .iter()
+                .zip(colors.borrow().iter())
+            {
+                overrides.insert((*style).to_string(), color.clone());
+            }
+            let xml = devcpp_core::scheme::scheme_with_overrides(
+                crate::theme::bundled_scheme(),
+                &overrides,
+            );
+            let dir = crate::theme::scheme_dir();
+            if std::fs::create_dir_all(&dir).is_ok()
+                && std::fs::write(dir.join("devcpp-custom.xml"), xml).is_ok()
+            {
+                let manager = sourceview::StyleSchemeManager::default();
+                manager.force_rescan();
+                if let Some(scheme) = manager.scheme("devcpp-custom") {
+                    buffer.set_style_scheme(Some(&scheme));
+                }
+            }
+        }
+    });
+    for (index, button) in color_buttons.iter().enumerate() {
+        let colors = Rc::clone(&colors);
+        let rebuild = Rc::clone(&rebuild_preview);
+        button.connect_rgba_notify(move |button| {
+            let color = button.rgba();
+            colors.borrow_mut()[index] = format!(
+                "#{:02x}{:02x}{:02x}",
+                (color.red().clamp(0.0, 1.0) * 255.0).round() as u8,
+                (color.green().clamp(0.0, 1.0) * 255.0).round() as u8,
+                (color.blue().clamp(0.0, 1.0) * 255.0).round() as u8,
+            );
+            rebuild();
+        });
+    }
+    let reset_colors = gtk::Button::with_label("Reset to defaults");
+    reset_colors.connect_clicked({
+        let colors = Rc::clone(&colors);
+        let buttons = color_buttons.clone();
+        move |_| {
+            let bundled = devcpp_core::scheme::parse_style_colors(crate::theme::bundled_scheme());
+            for (index, ((_, style), button)) in devcpp_core::scheme::SYNTAX_ELEMENTS
+                .iter()
+                .zip(buttons.iter())
+                .enumerate()
+            {
+                let color = bundled
+                    .get(*style)
+                    .cloned()
+                    .unwrap_or_else(|| "#d4d4d4".to_string());
+                colors.borrow_mut()[index] = color.clone();
+                button.set_rgba(&hex_to_rgba(&color));
+            }
+        }
+    });
+    let colors_column = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(10)
+        .build();
+    colors_column.append(&color_scroll);
+    colors_column.append(&reset_colors);
+    colors_page.append(&colors_column);
+    colors_page.append(&preview_frame);
+    notebook.append_page(&colors_page, Some(&gtk::Label::new(Some("Colors"))));
+
+    // --- Snippets ----------------------------------------------------------------
+    let snippets_page = gtk::Notebook::new();
+    let snippets = Rc::new(RefCell::new(if cfg.snippets.is_empty() {
+        devcpp_core::snippets::default_snippets()
+    } else {
+        cfg.snippets.clone()
+    }));
+    let snippets_list = gtk::ListBox::new();
+    snippets_list.set_selection_mode(gtk::SelectionMode::Single);
+    let snippet_rows: Rc<RefCell<Vec<gtk::ListBoxRow>>> = Rc::new(RefCell::new(Vec::new()));
+    let rebuild_snippets: Rc<dyn Fn()> = Rc::new({
+        let list = snippets_list.clone();
+        let rows = Rc::clone(&snippet_rows);
+        let snippets = Rc::clone(&snippets);
+        move || {
+            list.remove_all();
+            rows.borrow_mut().clear();
+            for snippet in snippets.borrow().iter() {
+                let row = gtk::ListBoxRow::new();
+                row.set_child(Some(
+                    &gtk::Label::builder()
+                        .xalign(0.0)
+                        .label(&snippet.name)
+                        .build(),
+                ));
+                list.append(&row);
+                rows.borrow_mut().push(row);
+            }
+        }
+    });
+    rebuild_snippets();
+    let snippets_scroll = gtk::ScrolledWindow::new();
+    snippets_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    snippets_scroll.set_vexpand(true);
+    snippets_scroll.set_child(Some(&snippets_list));
+    let snippet_buttons = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(6)
+        .build();
+    let add_snippet = gtk::Button::with_label("Add");
+    add_snippet.connect_clicked({
+        let parent = dialog.clone();
+        let snippets = Rc::clone(&snippets);
+        let rebuild = Rc::clone(&rebuild_snippets);
+        move |_| {
+            let snippets = Rc::clone(&snippets);
+            let rebuild = Rc::clone(&rebuild);
+            show_snippet_editor(
+                &parent,
+                "New snippet",
+                "",
+                "",
+                Box::new(move |name, code| {
+                    snippets
+                        .borrow_mut()
+                        .push(devcpp_core::snippets::Snippet { name, code });
+                    rebuild();
+                }),
+            );
+        }
+    });
+    let edit_snippet = gtk::Button::with_label("Edit");
+    edit_snippet.connect_clicked({
+        let parent = dialog.clone();
+        let list = snippets_list.clone();
+        let rows = Rc::clone(&snippet_rows);
+        let snippets = Rc::clone(&snippets);
+        let rebuild = Rc::clone(&rebuild_snippets);
+        move |_| {
+            let Some(selected) = list.selected_row() else {
+                return;
+            };
+            let weak = selected.downgrade();
+            let Some(index) = rows.borrow().iter().position(|row| row.downgrade() == weak) else {
+                return;
+            };
+            let (name, code) = {
+                let borrowed = snippets.borrow();
+                let snippet = &borrowed[index];
+                (snippet.name.clone(), snippet.code.clone())
+            };
+            let snippets = Rc::clone(&snippets);
+            let rebuild = Rc::clone(&rebuild);
+            show_snippet_editor(
+                &parent,
+                "Edit snippet",
+                &name,
+                &code,
+                Box::new(move |name, code| {
+                    if let Some(snippet) = snippets.borrow_mut().get_mut(index) {
+                        snippet.name = name;
+                        snippet.code = code;
+                    }
+                    rebuild();
+                }),
+            );
+        }
+    });
+    let remove_snippet = gtk::Button::with_label("Remove");
+    remove_snippet.connect_clicked({
+        let list = snippets_list.clone();
+        let rows = Rc::clone(&snippet_rows);
+        let snippets = Rc::clone(&snippets);
+        let rebuild = Rc::clone(&rebuild_snippets);
+        move |_| {
+            let Some(selected) = list.selected_row() else {
+                return;
+            };
+            let weak = selected.downgrade();
+            if let Some(index) = rows.borrow().iter().position(|row| row.downgrade() == weak) {
+                snippets.borrow_mut().remove(index);
+                rebuild();
+            }
+        }
+    });
+    snippet_buttons.append(&add_snippet);
+    snippet_buttons.append(&edit_snippet);
+    snippet_buttons.append(&remove_snippet);
+    let inserts_page = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(8)
+        .build();
+    margins(&inserts_page);
+    inserts_page.append(&snippets_scroll);
+    inserts_page.append(&snippet_buttons);
+    snippets_page.append_page(&inserts_page, Some(&gtk::Label::new(Some("Inserts"))));
+
+    let defaults_list = gtk::ListBox::new();
+    defaults_list.set_selection_mode(gtk::SelectionMode::None);
+    for snippet in devcpp_core::snippets::default_snippets() {
+        let row = gtk::ListBoxRow::new();
+        let column = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(2)
+            .build();
+        column.append(
+            &gtk::Label::builder()
+                .xalign(0.0)
+                .label(&snippet.name)
+                .build(),
+        );
+        let code = gtk::Label::builder()
+            .xalign(0.0)
+            .label(&snippet.code)
+            .build();
+        code.add_css_class("monospace");
+        column.append(&code);
+        row.set_child(Some(&column));
+        defaults_list.append(&row);
+    }
+    let defaults_scroll = gtk::ScrolledWindow::new();
+    defaults_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    defaults_scroll.set_child(Some(&defaults_list));
+    snippets_page.append_page(
+        &defaults_scroll,
+        Some(&gtk::Label::new(Some("Default Insert"))),
+    );
+    notebook.append_page(&snippets_page, Some(&gtk::Label::new(Some("Snippets"))));
+
+    // --- Completion ----------------------------------------------------------------
+    let completion_page = gtk::Notebook::new();
+    let code_completion = gtk::Grid::builder()
+        .row_spacing(6)
+        .column_spacing(12)
+        .build();
+    margins(&code_completion);
+    let cb_completion = gtk::CheckButton::with_label("Enable code completion popups");
+    cb_completion.set_active(cfg.completion_enabled);
+    let cb_trigger_dot = gtk::CheckButton::with_label("Popup after '.' member access");
+    cb_trigger_dot.set_active(cfg.completion_trigger_dot);
+    let cb_trigger_arrow = gtk::CheckButton::with_label("Popup after '->' member access");
+    cb_trigger_arrow.set_active(cfg.completion_trigger_arrow);
+    let cb_min_chars = gtk::SpinButton::with_range(0.0, 16.0, 1.0);
+    cb_min_chars.set_value(f64::from(cfg.completion_min_chars));
+    code_completion.attach(&cb_completion, 0, 0, 2, 1);
+    code_completion.attach(&cb_trigger_dot, 0, 1, 2, 1);
+    code_completion.attach(&cb_trigger_arrow, 0, 2, 2, 1);
+    code_completion.attach(
+        &gtk::Label::builder()
+            .xalign(0.0)
+            .label("Minimum prefix characters =")
+            .build(),
+        0,
+        3,
+        1,
+        1,
+    );
+    code_completion.attach(&cb_min_chars, 1, 3, 1, 1);
+    completion_page.append_page(
+        &code_completion,
+        Some(&gtk::Label::new(Some("Code Completion"))),
+    );
+    let symbol_completion = gtk::Grid::builder()
+        .row_spacing(6)
+        .column_spacing(12)
+        .build();
+    margins(&symbol_completion);
+    let cb_symbol_index = gtk::CheckButton::with_label("Completion uses the project symbol index");
+    cb_symbol_index.set_active(cfg.symbol_completion);
+    let cb_case_sensitive = gtk::CheckButton::with_label("Case sensitive prefix matching");
+    cb_case_sensitive.set_active(cfg.completion_case_sensitive);
+    symbol_completion.attach(&cb_symbol_index, 0, 0, 2, 1);
+    symbol_completion.attach(&cb_case_sensitive, 0, 1, 2, 1);
+    completion_page.append_page(
+        &symbol_completion,
+        Some(&gtk::Label::new(Some("Symbol Completion"))),
+    );
+    notebook.append_page(&completion_page, Some(&gtk::Label::new(Some("Completion"))));
+
+    // --- Autosave -------------------------------------------------------------------
+    let autosave = gtk::Grid::builder()
+        .row_spacing(6)
+        .column_spacing(12)
+        .build();
+    margins(&autosave);
+    let cb_autosave = gtk::CheckButton::with_label("Auto save");
+    cb_autosave.set_active(cfg.autosave_enabled);
+    let cb_backups = gtk::CheckButton::with_label("Keep backups on save");
+    cb_backups.set_active(cfg.backup_enabled);
+    let autosave_interval = gtk::SpinButton::with_range(0.0, 3600.0, 1.0);
+    autosave_interval.set_value(f64::from(cfg.autosave_interval));
+    let backup_count = gtk::SpinButton::with_range(0.0, 20.0, 1.0);
+    backup_count.set_value(f64::from(cfg.backup_count));
+    autosave.attach(&cb_autosave, 0, 0, 1, 1);
+    autosave.attach(
+        &gtk::Label::builder()
+            .xalign(0.0)
+            .label("Auto save interval (s) =")
+            .build(),
+        1,
+        0,
+        1,
+        1,
+    );
+    autosave.attach(&autosave_interval, 2, 0, 1, 1);
+    autosave.attach(&cb_backups, 0, 1, 1, 1);
+    autosave.attach(
+        &gtk::Label::builder()
+            .xalign(0.0)
+            .label("Backup count =")
+            .build(),
+        1,
+        1,
+        1,
+        1,
+    );
+    autosave.attach(&backup_count, 2, 1, 1, 1);
+    notebook.append_page(&autosave, Some(&gtk::Label::new(Some("Autosave"))));
+
+    // --- Buttons ----------------------------------------------------------------------
+    let button_row = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(8)
         .halign(gtk::Align::End)
-        .build();
-    let cancel = gtk::Button::with_label("Cancel");
-    let ok = gtk::Button::with_label("OK");
-    buttons.append(&cancel);
-    buttons.append(&ok);
-    let state_save = Rc::clone(state);
-    let vertical = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(12)
-        .margin_top(12)
+        .margin_top(10)
         .margin_bottom(12)
         .margin_start(12)
         .margin_end(12)
         .build();
-    vertical.append(&grid);
-    vertical.append(&buttons);
+    let cancel = gtk::Button::with_label("Cancel");
+    let ok = gtk::Button::with_label("OK");
+    button_row.append(&cancel);
+    button_row.append(&ok);
+    let vertical = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .build();
+    vertical.append(&notebook);
+    vertical.append(&button_row);
     dialog.set_child(Some(&vertical));
 
     let weak = dialog.clone();
     cancel.connect_clicked(move |_| weak.destroy());
     let weak = dialog.clone();
+    let state_save = Rc::clone(state);
+    let ui_save = Rc::clone(ui);
     ok.connect_clicked(move |_| {
         let mut config = state_save.borrow().config.clone();
-        config.editor.insert_spaces = tab.is_active();
-        config.editor.word_wrap = wrap.is_active();
-        config.editor.show_whitespace = ws.is_active();
-        config.editor.show_line_numbers = numbers.is_active();
-        config.editor.autosave_enabled = auto.is_active();
-        config.editor.right_margin_visible = margin.is_active();
-        config.editor.smart_home_end = smart.is_active();
-        config.editor.brace_matching = braces.is_active();
-        config.editor.trailing_ws_trim = trim.is_active();
-        config.editor.autosave_interval = autosave.value() as u16;
+        config.editor.insert_spaces = cb_insert_spaces.is_active();
+        config.editor.word_wrap = cb_word_wrap.is_active();
+        config.editor.show_whitespace = cb_whitespace.is_active();
+        config.editor.show_line_numbers = cb_numbers.is_active();
+        config.editor.right_margin_visible = cb_margin.is_active();
+        config.editor.smart_home_end = cb_smart.is_active();
+        config.editor.brace_matching = cb_braces.is_active();
+        config.editor.trailing_ws_trim = cb_trim.is_active();
+        config.editor.highlight_current_line = cb_current_line.is_active();
+        config.editor.auto_indent = cb_auto_indent.is_active();
+        config.editor.highlight_matching_symbols = cb_matching_symbols.is_active();
+        config.editor.caret_past_eol = cb_caret_past_eol.is_active();
+        config.editor.tab_width = tab_width.value() as u16;
+        config.editor.indent_width = indent_width.value() as u16;
         config.editor.right_margin_position = margin_column.value() as u16;
         config.editor.font_family = font_family.text().to_string();
         config.editor.font_size = font_size.value() as u16;
-        config.editor.tab_width = tab_width.value() as u16;
-        config.editor.indent_width = indent_width.value() as u16;
-        config.editor.highlight_current_line = current_line.is_active();
-        config.editor.auto_indent = auto_indent.is_active();
-        config.editor.backup_enabled = backups.is_active();
+        config.editor.completion_enabled = cb_completion.is_active();
+        config.editor.completion_trigger_dot = cb_trigger_dot.is_active();
+        config.editor.completion_trigger_arrow = cb_trigger_arrow.is_active();
+        config.editor.completion_min_chars = cb_min_chars.value() as u16;
+        config.editor.symbol_completion = cb_symbol_index.is_active();
+        config.editor.completion_case_sensitive = cb_case_sensitive.is_active();
+        config.editor.autosave_enabled = cb_autosave.is_active();
+        config.editor.autosave_interval = autosave_interval.value() as u16;
+        config.editor.backup_enabled = cb_backups.is_active();
         config.editor.backup_count = backup_count.value() as u8;
+        let new_snippets = snippets.borrow().clone();
+        let snippets_changed = new_snippets != config.editor.snippets;
+        config.editor.snippets = new_snippets;
+        // Colours: only a deviation from the bundled scheme earns a custom
+        // file; otherwise the config falls back to `devcpp-dark`.
+        let bundled = devcpp_core::scheme::parse_style_colors(crate::theme::bundled_scheme());
+        let mut overrides = std::collections::BTreeMap::new();
+        for ((_, style), color) in devcpp_core::scheme::SYNTAX_ELEMENTS
+            .iter()
+            .zip(colors.borrow().iter())
+        {
+            overrides.insert((*style).to_string(), color.clone());
+        }
+        let differs = devcpp_core::scheme::SYNTAX_ELEMENTS
+            .iter()
+            .zip(colors.borrow().iter())
+            .any(|((_, style), color)| bundled.get(*style).is_none_or(|base| base != color));
+        config.editor.style_colors = if differs {
+            overrides.clone()
+        } else {
+            std::collections::BTreeMap::new()
+        };
+        config.editor.style_scheme = if differs {
+            "devcpp-custom".to_string()
+        } else {
+            String::new()
+        };
+        if differs {
+            let xml = devcpp_core::scheme::scheme_with_overrides(
+                crate::theme::bundled_scheme(),
+                &overrides,
+            );
+            let dir = crate::theme::scheme_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(dir.join("devcpp-custom.xml"), xml);
+            sourceview::StyleSchemeManager::default().force_rescan();
+        }
         weak.destroy();
         state_save
             .borrow_mut()
             .apply_editor_settings(&config.editor);
+        if snippets_changed {
+            install_menu(&ui_save, &state_save);
+        }
+    });
+
+    // Dev hook (companion to `DEVCP_OPEN_ACTION`): `DEVCP_TAB=2` opens the
+    // dialog on the given notebook page, so every tab can be verified by
+    // screenshot without a pointer.
+    if let Ok(page) = std::env::var("DEVCP_TAB") {
+        if let Ok(page) = page.trim().parse::<u32>() {
+            notebook.set_current_page(Some(page));
+        }
+    }
+
+    dialog.present();
+}
+
+/// Modal name/code editor for one snippet; `save` receives the new values.
+fn show_snippet_editor(
+    parent: &gtk::Window,
+    title: &str,
+    name: &str,
+    code: &str,
+    save: Box<dyn Fn(String, String)>,
+) {
+    let dialog = gtk::Window::builder()
+        .title(title)
+        .transient_for(parent)
+        .modal(true)
+        .default_width(480)
+        .default_height(380)
+        .build();
+    panels::esc_close(&dialog);
+    let name_entry = gtk::Entry::builder().text(name).build();
+    let code_buffer = gtk::TextBuffer::new(None);
+    code_buffer.set_text(code);
+    let code_view = gtk::TextView::with_buffer(&code_buffer);
+    code_view.set_monospace(true);
+    let scroll = gtk::ScrolledWindow::new();
+    scroll.set_child(Some(&code_view));
+    scroll.set_vexpand(true);
+    let grid = gtk::Grid::builder()
+        .row_spacing(8)
+        .column_spacing(12)
+        .margin_top(12)
+        .margin_bottom(12)
+        .margin_start(12)
+        .margin_end(12)
+        .build();
+    grid.attach(
+        &gtk::Label::builder().xalign(0.0).label("Name =").build(),
+        0,
+        0,
+        1,
+        1,
+    );
+    grid.attach(&name_entry, 1, 0, 1, 1);
+    grid.attach(&scroll, 0, 1, 2, 1);
+    let button_row = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(8)
+        .halign(gtk::Align::End)
+        .margin_top(8)
+        .margin_end(12)
+        .margin_bottom(12)
+        .build();
+    let cancel = gtk::Button::with_label("Cancel");
+    let ok = gtk::Button::with_label("OK");
+    button_row.append(&cancel);
+    button_row.append(&ok);
+    let vertical = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .build();
+    vertical.append(&grid);
+    vertical.append(&button_row);
+    dialog.set_child(Some(&vertical));
+    let weak = dialog.clone();
+    cancel.connect_clicked(move |_| weak.destroy());
+    let weak = dialog.clone();
+    let name_entry = name_entry.clone();
+    let code_buffer = code_buffer.clone();
+    ok.connect_clicked(move |_| {
+        save(
+            name_entry.text().to_string(),
+            code_buffer
+                .text(&code_buffer.start_iter(), &code_buffer.end_iter(), false)
+                .to_string(),
+        );
+        weak.destroy();
     });
     dialog.present();
 }

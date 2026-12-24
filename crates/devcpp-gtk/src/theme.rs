@@ -27,7 +27,7 @@ pub const DARK_CSS: &str = include_str!("../data/devcpp-dark.css");
 const DARK_SCHEME: &str = include_str!("../data/schemes/devcpp-dark.xml");
 
 /// Directory where the bundled scheme file is materialised.
-fn scheme_dir() -> PathBuf {
+pub(crate) fn scheme_dir() -> PathBuf {
     let base = std::env::var_os("XDG_CONFIG_HOME").map_or_else(
         || {
             std::env::var_os("HOME").map_or_else(
@@ -38,6 +38,11 @@ fn scheme_dir() -> PathBuf {
         PathBuf::from,
     );
     base.join("devcpp").join("schemes")
+}
+
+/// The bundled dark scheme source, for the Colors tab that starts from it.
+pub fn bundled_scheme() -> &'static str {
+    DARK_SCHEME
 }
 
 /// Registers the bundled `devcpp-dark` scheme with GtkSourceView.

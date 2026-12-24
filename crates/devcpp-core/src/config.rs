@@ -66,6 +66,26 @@ pub struct EditorConfig {
     pub autosave_interval: u16,
     /// Read and write source files as UTF-8 (Dev-C++ "Use UTF-8 encoding").
     pub utf8: bool,
+    /// Automatic completion popups are enabled at all.
+    pub completion_enabled: bool,
+    /// The popup follows a `.` member access.
+    pub completion_trigger_dot: bool,
+    /// The popup follows a `->` member access.
+    pub completion_trigger_arrow: bool,
+    /// The popup only appears once the typed prefix reaches this length.
+    pub completion_min_chars: u16,
+    /// Completion draws its candidates from the project symbol index.
+    pub symbol_completion: bool,
+    /// Prefix matching against the index is case sensitive.
+    pub completion_case_sensitive: bool,
+    /// User snippets (Editor Options → Snippets). A config written before
+    /// this field existed must still offer the eight original blocks, so the
+    /// serde default is the bundled list, not an empty vector.
+    #[serde(default = "crate::snippets::default_snippets")]
+    pub snippets: Vec<crate::snippets::Snippet>,
+    /// Per-element foreground colours of the custom syntax scheme
+    /// (Editor Options → Colors); empty means the bundled scheme as shipped.
+    pub style_colors: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for EditorConfig {
@@ -98,6 +118,14 @@ impl Default for EditorConfig {
             autosave_enabled: false,
             autosave_interval: 300,
             utf8: true,
+            completion_enabled: true,
+            completion_trigger_dot: true,
+            completion_trigger_arrow: true,
+            completion_min_chars: 2,
+            symbol_completion: true,
+            completion_case_sensitive: false,
+            snippets: crate::snippets::default_snippets(),
+            style_colors: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -313,6 +341,9 @@ word_wrap = false
         assert_eq!(cfg.indent_width, 4);
         assert_eq!(cfg.right_margin_position, 80);
         assert!(cfg.smart_home_end);
+        // A pre-snippets config must gain the eight bundled blocks, not an
+        // empty list, or Edit → Insert Snippet would lose its rows.
+        assert_eq!(cfg.snippets, crate::snippets::default_snippets());
     }
 
     #[test]

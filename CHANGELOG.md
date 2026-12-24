@@ -5,6 +5,25 @@
 ## [Unreleased]
 
 ### Added
+- **Dev-хуки `DEVCP_OPEN_ACTION`/`DEVCP_TAB` для живой верификации.**
+  D-Bus-экспорт `org.gtk.Actions` у GTK 4.24.2 пуст (проверено
+  минимальным python-gi приложением), а `Notebook` не имеет привязки
+  Ctrl+PageUp/Down: переменная окружения активирует `win.<name>` через
+  400 мс после `present()`, вторая переключает вкладку диалога до показа
+  (ADR-19).
+- **Tools → Editor Options: шесть вкладок оригинала.** Диалог переехал из
+  View и перестроен по `TEditorOptFrm`: General (12 переключателей + tab/
+  indent/margin), Fonts (family/size + живое превью), Colors (11 элементов
+  палитры с `ColorDialogButton`, живое превью кода и запись
+  `devcpp-custom.xml` в каталог схем + `force_rescan`), Snippets
+  (Inserts: Add/Edit/Remove + редактор; read-only Default Insert),
+  Completion (авто-поповер, триггеры `.`/`->`, min chars, symbol index,
+  регистр) и Autosave (интервал + бэкапы). ADR-18.
+- **Edit → Insert Snippet ▸.** Пункты меню строятся из
+  `config.editor.snippets` позиционными действиями
+  `win.insert-snippet.<n>`; вставка идёт через `insert_at_cursor`.
+  В ядре — `devcpp_core::snippets` (восемь дефолтных блоков) и
+  `devcpp_core::scheme` (разбор/перезапись цветов схемы, +11 тестов).
 - **File → New ▸: подменю оригинала.** Source File / Project… / Template ▸ /
   Class…. Подменю Template перечисляет все десять шаблонов и создаёт проект
   через тот же хвост `adopt_project`, что и мастер; Class… генерирует пару
@@ -106,6 +125,22 @@
   Display-скоуп заодно красит диалоги.
 
 ### Fixed
+- **Welcome-страница сдвигала индексы всех действий редактора.** `dismiss`
+  лишь скрывала страницу, поэтому ноутбук держал `[welcome(0), editor(1)]`
+  при одном редакторе в `AppState::editors`: `current_editor` и close-tab
+  смотрели не в тот индекс, и все editor-действия (включая Insert Snippet)
+  молча не срабатывали при запуске с файлом. Теперь `dismiss` удаляет
+  страницу из ноутбука целиком, а `show` возвращает её на место
+  (ADR-19).
+- **Старый `config.toml` терял сниппеты.** Контейнерный `#[serde(default)]`
+  дополнял отсутствующий ключ пустым `Vec`, и Edit → Insert Snippet
+  оставался без строк. Поле получает полевой default
+  `default_snippets()`; тест миграции проверяет восемь блоков.
+- **Вкладка Colors вкладывала список в щель.** `color_scroll` добавлялся в
+  страницу дважды и без propagate/min-width, поэтому схлопывался в
+  полоску слева от превью. Теперь один родитель (`colors_column`),
+  propagate natural width/height и min-content 260: список из 11 элементов
+  со свотчами и Reset стоят слева, превью справа.
 - **Правый маржин не появлялся никогда:** `apply_editor_config` подавал
   `set_show_right_margin(cfg.show_minimap)` вместо `right_margin_visible`,
   а `right_margin_position` не использовался. Теперь читаются оба поля.
