@@ -1,15 +1,17 @@
 //! Project Options dialog (Dev-C++ `ProjectOptionsFrm`).
 //!
-//! The original has eight tabs. This dialog carries the ones that change the
-//! build on Linux; the Windows-only bits (Version Info, resource scripts) live
-//! on their own tab so the data still round-trips through the `.dev` file.
+//! The original has eight tabs. This dialog carries General, Files,
+//! Compiler, Output, Makefile and Version; the Windows-only directory
+//! split (FilesDir/OutputDir/CompOpts) lives on the pages that already
+//! cover the same data on Linux, so everything round-trips through the
+//! `.dev` file.
 //!
 //! Run: `show_project_options(&ui, &state)` from Project → Project Options.
 use gtk::prelude::*;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use devcpp_core::project::{ProjectOptions, ProjectType};
+use devcpp_core::project::{ProjectOptions, ProjectType, Unit, VersionInfo};
 
 use crate::app::{AppState, Ui};
 use crate::panels::{show_error, show_info};
@@ -26,6 +28,12 @@ pub fn show_project_options(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
         .as_ref()
         .map(|p| p.options.clone())
         .unwrap_or_default();
+    let units = state
+        .borrow()
+        .project
+        .as_ref()
+        .map(|p| p.units.clone())
+        .unwrap_or_default();
     let dialog = gtk::Window::builder()
         .title("Project options")
         .transient_for(&ui.window)
@@ -34,7 +42,13 @@ pub fn show_project_options(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
         .default_height(560)
         .build();
     crate::panels::esc_close(&dialog);
-    let pages = build_pages(&options);
+    let pages = build_pages(&options, &units);
+    // Dev hook (ADR-19): starting tab for live verification.
+    if let Ok(tab) = std::env::var("DEVCP_TAB") {
+        if let Ok(index) = tab.parse::<u32>() {
+            pages.notebook.set_current_page(Some(index));
+        }
+    }
     let notebook = &pages.notebook;
 
     let apply = gtk::Button::with_label("Apply");
@@ -67,6 +81,7 @@ pub fn show_project_options(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
         let mut app_state = state_apply.borrow_mut();
         if let Some(project) = app_state.project.as_mut() {
             project.options = fresh;
+            pages_apply.apply_units(&mut project.units);
             drop(app_state);
             // The original writes the .dev file on OK; a failed save is
             // reported rather than silently dropping the edits.
@@ -113,9 +128,60 @@ struct Pages {
     host_application: gtk::Entry,
     make_includes: gtk::Entry,
     cmd_line_args: gtk::Entry,
+    /// One row per project unit: name plus its Compile/Link toggles.
+    unit_rows: Vec<(String, gtk::CheckButton, gtk::CheckButton)>,
+    ver_major: gtk::SpinButton,
+    ver_minor: gtk::SpinButton,
+    ver_release: gtk::SpinButton,
+    ver_build: gtk::SpinButton,
+    ver_language: gtk::SpinButton,
+    ver_charset: gtk::SpinButton,
+    ver_company: gtk::Entry,
+    ver_file_version: gtk::Entry,
+    ver_file_description: gtk::Entry,
+    ver_internal_name: gtk::Entry,
+    ver_legal_copyright: gtk::Entry,
+    ver_legal_trademarks: gtk::Entry,
+    ver_original_filename: gtk::Entry,
+    ver_product_name: gtk::Entry,
+    ver_product_version: gtk::Entry,
+    ver_auto_inc: gtk::CheckButton,
+    ver_sync: gtk::CheckButton,
 }
 
 impl Pages {
+    /// Writes the Compile/Link toggles back onto the project units.
+    fn apply_units(&self, units: &mut [Unit]) {
+        for (name, compile, link) in &self.unit_rows {
+            if let Some(unit) = units.iter_mut().find(|u| &u.file_name == name) {
+                unit.compile = compile.is_active();
+                unit.link = link.is_active();
+            }
+        }
+    }
+
+    /// The Version tab read back into a `VersionInfo`.
+    fn collect_version(&self) -> VersionInfo {
+        VersionInfo {
+            major: self.ver_major.value() as u32,
+            minor: self.ver_minor.value() as u32,
+            release: self.ver_release.value() as u32,
+            build: self.ver_build.value() as u32,
+            language_id: self.ver_language.value() as u32,
+            charset_id: self.ver_charset.value() as u32,
+            company_name: self.ver_company.text().to_string(),
+            file_version: self.ver_file_version.text().to_string(),
+            file_description: self.ver_file_description.text().to_string(),
+            internal_name: self.ver_internal_name.text().to_string(),
+            legal_copyright: self.ver_legal_copyright.text().to_string(),
+            legal_trademarks: self.ver_legal_trademarks.text().to_string(),
+            original_filename: self.ver_original_filename.text().to_string(),
+            product_name: self.ver_product_name.text().to_string(),
+            product_version: self.ver_product_version.text().to_string(),
+            auto_inc_build_nr: self.ver_auto_inc.is_active(),
+            sync_product: self.ver_sync.is_active(),
+        }
+    }
     /// Reads the widgets into a new `ProjectOptions`.
     fn collect(&self) -> ProjectOptions {
         let project_type = project_type_of(
@@ -150,7 +216,7 @@ impl Pages {
             support_xp_themes: self.preserved.support_xp_themes,
             compiler_set: self.preserved.compiler_set,
             compiler_options: self.preserved.compiler_options.clone(),
-            version_info: self.preserved.version_info.clone(),
+            version_info: self.collect_version(),
         }
     }
 }
@@ -173,7 +239,7 @@ fn project_type_of(gui: bool, static_lib: bool, dynamic_lib: bool) -> ProjectTyp
 }
 
 /// Builds every page and keeps a handle on the widgets that are read back.
-fn build_pages(options: &ProjectOptions) -> Pages {
+fn build_pages(options: &ProjectOptions, units: &[Unit]) -> Pages {
     let notebook = gtk::Notebook::builder()
         .tab_pos(gtk::PositionType::Top)
         .build();
@@ -209,6 +275,10 @@ fn build_pages(options: &ProjectOptions) -> Pages {
     attach_label(&general, "Host application", &host_application, 3);
 
     notebook.append_page(&general, Some(&gtk::Label::new(Some("General"))));
+
+    // --- Files ---------------------------------------------------------------
+    let (files, unit_rows) = build_files_page(units);
+    notebook.append_page(&files, Some(&gtk::Label::new(Some("Files"))));
 
     // --- Compiler ----------------------------------------------------------
     let compiler = grid();
@@ -250,6 +320,10 @@ fn build_pages(options: &ProjectOptions) -> Pages {
     attach_label(&makefile, "Command-line parameters", &cmd_line_args, 1);
     notebook.append_page(&makefile, Some(&gtk::Label::new(Some("Makefile"))));
 
+    // --- Version -------------------------------------------------------------
+    let version = build_version_page(&options.version_info);
+    notebook.append_page(&version.grid, Some(&gtk::Label::new(Some("Version"))));
+
     Pages {
         notebook,
         preserved: options.clone(),
@@ -272,7 +346,174 @@ fn build_pages(options: &ProjectOptions) -> Pages {
         host_application,
         make_includes,
         cmd_line_args,
+        unit_rows,
+        ver_major: version.ver_major,
+        ver_minor: version.ver_minor,
+        ver_release: version.ver_release,
+        ver_build: version.ver_build,
+        ver_language: version.ver_language,
+        ver_charset: version.ver_charset,
+        ver_company: version.ver_company,
+        ver_file_version: version.ver_file_version,
+        ver_file_description: version.ver_file_description,
+        ver_internal_name: version.ver_internal_name,
+        ver_legal_copyright: version.ver_legal_copyright,
+        ver_legal_trademarks: version.ver_legal_trademarks,
+        ver_original_filename: version.ver_original_filename,
+        ver_product_name: version.ver_product_name,
+        ver_product_version: version.ver_product_version,
+        ver_auto_inc: version.ver_auto_inc,
+        ver_sync: version.ver_sync,
     }
+}
+
+/// The Files page: one row per unit with its Compile and Link toggles.
+///
+/// The original lists the units with per-unit compile/link checkboxes;
+/// an empty project shows a placeholder instead of a bare list.
+fn build_files_page(
+    units: &[Unit],
+) -> (
+    gtk::ScrolledWindow,
+    Vec<(String, gtk::CheckButton, gtk::CheckButton)>,
+) {
+    let column = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(4)
+        .margin_top(10)
+        .margin_bottom(10)
+        .margin_start(10)
+        .margin_end(10)
+        .build();
+    let mut rows = Vec::new();
+    if units.is_empty() {
+        let empty = gtk::Label::new(Some("No units in the project."));
+        empty.set_xalign(0.0);
+        column.append(&empty);
+    }
+    for unit in units {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let name = gtk::Label::new(Some(&unit.file_name));
+        name.set_xalign(0.0);
+        name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        name.set_hexpand(true);
+        row.append(&name);
+        let compile = gtk::CheckButton::with_label("Compile");
+        compile.set_active(unit.compile);
+        row.append(&compile);
+        let link = gtk::CheckButton::with_label("Link");
+        link.set_active(unit.link);
+        row.append(&link);
+        column.append(&row);
+        rows.push((unit.file_name.clone(), compile, link));
+    }
+    (
+        gtk::ScrolledWindow::builder()
+            .hexpand(true)
+            .vexpand(true)
+            .child(&column)
+            .build(),
+        rows,
+    )
+}
+
+/// The Version tab: the `VersionInfoFrm` fields of the original.
+struct VersionWidgets {
+    grid: gtk::Grid,
+    ver_major: gtk::SpinButton,
+    ver_minor: gtk::SpinButton,
+    ver_release: gtk::SpinButton,
+    ver_build: gtk::SpinButton,
+    ver_language: gtk::SpinButton,
+    ver_charset: gtk::SpinButton,
+    ver_company: gtk::Entry,
+    ver_file_version: gtk::Entry,
+    ver_file_description: gtk::Entry,
+    ver_internal_name: gtk::Entry,
+    ver_legal_copyright: gtk::Entry,
+    ver_legal_trademarks: gtk::Entry,
+    ver_original_filename: gtk::Entry,
+    ver_product_name: gtk::Entry,
+    ver_product_version: gtk::Entry,
+    ver_auto_inc: gtk::CheckButton,
+    ver_sync: gtk::CheckButton,
+}
+
+/// A spin button for one numeric version field.
+fn spin(value: u32) -> gtk::SpinButton {
+    let spin = gtk::SpinButton::with_range(0.0, 65535.0, 1.0);
+    spin.set_value(f64::from(value));
+    spin
+}
+
+fn build_version_page(info: &VersionInfo) -> VersionWidgets {
+    let grid = grid();
+    let ver_major = spin(info.major);
+    let ver_minor = spin(info.minor);
+    let ver_release = spin(info.release);
+    let ver_build = spin(info.build);
+    let numbers = hbox_spins(&[&ver_major, &ver_minor, &ver_release, &ver_build]);
+    attach_label(&grid, "Version (major.minor.release.build)", &numbers, 0);
+    let ver_language = spin(info.language_id);
+    attach_label(&grid, "Language ID", &ver_language, 1);
+    let ver_charset = spin(info.charset_id);
+    attach_label(&grid, "Character set ID", &ver_charset, 2);
+    let ver_company = entry(&info.company_name);
+    attach_label(&grid, "Company name", &ver_company, 3);
+    let ver_file_version = entry(&info.file_version);
+    attach_label(&grid, "File version", &ver_file_version, 4);
+    let ver_file_description = entry(&info.file_description);
+    attach_label(&grid, "File description", &ver_file_description, 5);
+    let ver_internal_name = entry(&info.internal_name);
+    attach_label(&grid, "Internal name", &ver_internal_name, 6);
+    let ver_legal_copyright = entry(&info.legal_copyright);
+    attach_label(&grid, "Legal copyright", &ver_legal_copyright, 7);
+    let ver_legal_trademarks = entry(&info.legal_trademarks);
+    attach_label(&grid, "Legal trademarks", &ver_legal_trademarks, 8);
+    let ver_original_filename = entry(&info.original_filename);
+    attach_label(&grid, "Original filename", &ver_original_filename, 9);
+    let ver_product_name = entry(&info.product_name);
+    attach_label(&grid, "Product name", &ver_product_name, 10);
+    let ver_product_version = entry(&info.product_version);
+    attach_label(&grid, "Product version", &ver_product_version, 11);
+    let ver_auto_inc = gtk::CheckButton::with_label("Increment build number automatically");
+    ver_auto_inc.set_active(info.auto_inc_build_nr);
+    attach_label(&grid, "", &ver_auto_inc, 12);
+    let ver_sync = gtk::CheckButton::with_label("Keep product and file version in sync");
+    ver_sync.set_active(info.sync_product);
+    attach_label(&grid, "", &ver_sync, 13);
+    VersionWidgets {
+        grid,
+        ver_major,
+        ver_minor,
+        ver_release,
+        ver_build,
+        ver_language,
+        ver_charset,
+        ver_company,
+        ver_file_version,
+        ver_file_description,
+        ver_internal_name,
+        ver_legal_copyright,
+        ver_legal_trademarks,
+        ver_original_filename,
+        ver_product_name,
+        ver_product_version,
+        ver_auto_inc,
+        ver_sync,
+    }
+}
+
+/// Several spin buttons laid out horizontally.
+fn hbox_spins(widgets: &[&gtk::SpinButton]) -> gtk::Box {
+    let box_ = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(8)
+        .build();
+    for w in widgets {
+        box_.append(*w);
+    }
+    box_
 }
 
 /// A labelled grid with the standard dialog margins.
@@ -333,6 +574,24 @@ mod tests {
     use devcpp_core::project::VersionInfo;
 
     #[gtk::test]
+    fn files_page_toggles_write_back_to_units() {
+        let unit = Unit {
+            file_name: "main.cpp".to_string(),
+            compile: true,
+            link: true,
+            ..Unit::default()
+        };
+        let pages = build_pages(&ProjectOptions::default(), std::slice::from_ref(&unit));
+        assert_eq!(pages.unit_rows.len(), 1);
+        // Uncheck Compile on the row, then write the toggles back.
+        pages.unit_rows[0].1.set_active(false);
+        let mut units = vec![unit];
+        pages.apply_units(&mut units);
+        assert!(!units[0].compile);
+        assert!(units[0].link);
+    }
+
+    #[gtk::test]
     fn collect_preserves_options_not_rendered_by_the_dialog() {
         let options = ProjectOptions {
             private_resource: "app.rc".to_string(),
@@ -352,7 +611,7 @@ mod tests {
             ..ProjectOptions::default()
         };
 
-        let pages = build_pages(&options);
+        let pages = build_pages(&options, &[]);
         let collected = pages.collect();
 
         assert_eq!(collected.private_resource, options.private_resource);

@@ -5,6 +5,11 @@
 ## [Unreleased]
 
 ### Added
+- **Project Options: вкладки Files и Version.** Files — построчная таблица
+  юнитов с переключателями Compile/Link (`apply_units` пишет флаги в
+  `Project::units`); Version — редактор `VersionInfo` (четыре спина версии,
+  Language/Charset id, девять строк, два чекбокса) вместо копирования из
+  preserved. ADR-21.
 - **Compiler Options: вкладки Directories и Programs + панель описания.**
   Директории include/library/resource правятся построчно и склеиваются в
   `ProjectOptions::includes/libs/resource_includes`; Programs (C/C++/
