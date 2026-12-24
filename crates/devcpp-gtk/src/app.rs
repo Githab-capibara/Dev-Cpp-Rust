@@ -2484,26 +2484,82 @@ fn show_new_project_wizard(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
         .build();
     grid.append(&name_entry);
 
-    // Template picker with live description.
+    // Template picker: one row per template (name + description), like the
+    // original's icon list; the selected row drives the language radios.
     grid.append(&gtk::Label::new(Some("Project type")));
-    let template_choice = gtk::ComboBoxText::new();
+    let template_list = gtk::ListBox::new();
+    template_list.set_selection_mode(gtk::SelectionMode::Browse);
+    let mut template_rows: Vec<gtk::ListBoxRow> = Vec::new();
     for template in templates::TEMPLATES {
-        template_choice.append_text(template.name);
+        let row = gtk::ListBoxRow::new();
+        let column = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(2)
+            .margin_top(4)
+            .margin_bottom(4)
+            .build();
+        let name = gtk::Label::new(Some(template.name));
+        name.set_xalign(0.0);
+        name.add_css_class("heading");
+        column.append(&name);
+        let description = gtk::Label::new(Some(template.description));
+        description.set_xalign(0.0);
+        description.set_wrap(true);
+        description.set_wrap_mode(gtk::pango::WrapMode::Word);
+        description.add_css_class("dim-label");
+        column.append(&description);
+        row.set_child(Some(&column));
+        template_list.append(&row);
+        template_rows.push(row);
     }
-    template_choice.set_active(Some(0));
-    grid.append(&template_choice);
+    let list_scroller = gtk::ScrolledWindow::builder()
+        .hexpand(true)
+        .vexpand(true)
+        .propagate_natural_height(true)
+        .min_content_height(220)
+        .child(&template_list)
+        .build();
+    grid.append(&list_scroller);
+    // The first template starts selected, like the original's list.
+    template_list.select_row(template_rows.first());
 
-    let description = gtk::Label::new(Some(templates::TEMPLATES[0].description));
-    description.set_xalign(0.0);
-    description.set_wrap(true);
-    grid.append(&description);
+    // Language radios: the original's "C++ project / C project" pair. The
+    // template default selects one until the user overrides it.
+    let language_row = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(12)
+        .build();
+    let cpp_radio = gtk::CheckButton::with_label("C++ project");
+    let c_radio = gtk::CheckButton::with_label("C project");
+    c_radio.set_group(Some(&cpp_radio));
+    cpp_radio.set_active(templates::TEMPLATES[0].default_cpp);
+    language_row.append(&cpp_radio);
+    language_row.append(&c_radio);
+    grid.append(&language_row);
 
-    let label_for_description = description.clone();
-    template_choice.connect_changed(move |choice| {
-        if let Some(index) = choice.active() {
-            if let Some(template) = templates::TEMPLATES.get(index as usize) {
-                label_for_description.set_text(template.description);
-            }
+    let make_default = gtk::CheckButton::with_label("Make default language");
+    make_default.set_tooltip_text(Some(
+        "Store the chosen language as the project default instead of the template's own.",
+    ));
+    grid.append(&make_default);
+
+    let rows_for_selection = template_rows.clone();
+    let cpp_radio_selection = cpp_radio.clone();
+    let c_radio_selection = c_radio.clone();
+    template_list.connect_selected_rows_changed(move |list| {
+        let Some(selected) = list.selected_row() else {
+            return;
+        };
+        let Some(index) = rows_for_selection
+            .iter()
+            .position(|row| row.downgrade() == selected.downgrade())
+        else {
+            return;
+        };
+        if let Some(template) = templates::TEMPLATES.get(index) {
+            // Exactly one radio stays lit, mirroring the template language.
+            cpp_radio_selection.set_active(template.default_cpp);
+            c_radio_selection.set_active(!template.default_cpp);
         }
     });
 
@@ -2542,6 +2598,19 @@ fn show_new_project_wizard(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     let create = gtk::Button::with_label("Create");
     create.add_css_class("suggested-action");
     header.pack_start(&cancel);
+    // The original carries a Help button beside Cancel.
+    let help = gtk::Button::with_label("Help");
+    header.pack_start(&help);
+    let help_window = ui.window.clone();
+    help.connect_clicked(move |_| {
+        panels::show_info(
+            &help_window,
+            "New Project",
+            "Pick a template, name the project and choose a folder.\n\
+             The language radios override the template's own language when\n\
+             \"Make default language\" is checked.",
+        );
+    });
     header.pack_end(&create);
     dialog.set_titlebar(Some(&header));
     content.append(&grid);
@@ -2564,7 +2633,10 @@ fn show_new_project_wizard(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     cancel.connect_clicked(move |_| dialog_cancel.close());
     let dialog_create = dialog.clone();
     let name_create = name_entry.clone();
-    let choice_create = template_choice.clone();
+    let list_create = template_list.clone();
+    let rows_create = template_rows.clone();
+    let cpp_create = cpp_radio.clone();
+    let make_default_create = make_default.clone();
     let folder_create = folder_entry.clone();
     let ui_create = Rc::clone(ui);
     let state_create = Rc::clone(state);
@@ -2573,16 +2645,31 @@ fn show_new_project_wizard(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
         let state_create = Rc::clone(&state_create);
         let dialog_create = dialog_create.clone();
         let name_create = name_create.clone();
-        let choice_create = choice_create.clone();
+        let list_create = list_create.clone();
+        let rows_create = rows_create.clone();
+        let cpp_create = cpp_create.clone();
+        let make_default_create = make_default_create.clone();
         let folder_create = folder_create.clone();
         move || {
+            let index = list_create
+                .selected_row()
+                .and_then(|selected| {
+                    rows_create
+                        .iter()
+                        .position(|row| row.downgrade() == selected.downgrade())
+                })
+                .unwrap_or(0);
             create_project_from_wizard(
                 &ui_create,
                 &state_create,
                 &dialog_create,
-                &name_create,
-                &choice_create,
-                &folder_create,
+                &WizardFields {
+                    name: &name_create,
+                    template_index: index,
+                    language_cpp: cpp_create.is_active(),
+                    make_default: make_default_create.is_active(),
+                    folder: &folder_create,
+                },
             );
         }
     };
@@ -2595,16 +2682,24 @@ fn show_new_project_wizard(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     dialog.present();
 }
 
+/// The wizard's editable state, bundled so the create function stays
+/// within the clippy argument limit.
+struct WizardFields<'a> {
+    name: &'a gtk::Entry,
+    template_index: usize,
+    language_cpp: bool,
+    make_default: bool,
+    folder: &'a gtk::Entry,
+}
+
 /// Validates the wizard fields, creates the project and opens it.
 fn create_project_from_wizard(
     ui: &Rc<Ui>,
     state: &Rc<RefCell<AppState>>,
     dialog: &gtk::Window,
-    name_entry: &gtk::Entry,
-    template_choice: &gtk::ComboBoxText,
-    folder_entry: &gtk::Entry,
+    fields: &WizardFields,
 ) {
-    let name = name_entry.text().trim().to_string();
+    let name = fields.name.text().trim().to_string();
     if name.is_empty() {
         panels::show_error(&ui.window, "Invalid name", "The project name is empty.");
         return;
@@ -2617,7 +2712,7 @@ fn create_project_from_wizard(
         );
         return;
     }
-    let folder_text = folder_entry.text().trim().to_string();
+    let folder_text = fields.folder.text().trim().to_string();
     if folder_text.is_empty() {
         panels::show_error(
             &ui.window,
@@ -2627,12 +2722,12 @@ fn create_project_from_wizard(
         return;
     }
     let folder = PathBuf::from(folder_text);
-    let index = template_choice.active().unwrap_or(0) as usize;
-    let Some(template) = templates::TEMPLATES.get(index) else {
+    let Some(template) = templates::TEMPLATES.get(fields.template_index) else {
         panels::show_error(&ui.window, "No template", "The chosen template is unknown.");
         return;
     };
-    if adopt_project(ui, state, template, &name, &folder) {
+    let language_override = fields.make_default.then_some(fields.language_cpp);
+    if adopt_project(ui, state, template, &name, &folder, language_override) {
         dialog.close();
     }
 }
@@ -2648,10 +2743,26 @@ fn adopt_project(
     template: &templates::Template,
     name: &str,
     folder: &Path,
+    language_override: Option<bool>,
 ) -> bool {
     match templates::create(template, name, folder) {
         Ok(dev_path) => match Project::load(&dev_path) {
-            Ok(project) => {
+            Ok(mut project) => {
+                // "Make default language" stores the radio choice as the
+                // project default (and follows with the linker) instead of
+                // the template's own language; per-unit flags keep the
+                // template's values and stay editable per unit.
+                if let Some(cpp) = language_override {
+                    project.options.use_gpp = cpp;
+                    project.options.linker_cmd = if cpp { "g++" } else { "gcc" }.to_string();
+                    if let Err(e) = project.save() {
+                        panels::show_error(
+                            &ui.window,
+                            "Cannot save project",
+                            &format!("{e}\nThe language choice was not written to the .dev file."),
+                        );
+                    }
+                }
                 ui.project_panel.set_project(&project);
                 let symbol_index = parse_project_status(ui, &project);
                 ui.class_panel.set_index(&symbol_index);
@@ -2760,6 +2871,9 @@ fn create_project_from_template(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, inde
                 template,
                 &name,
                 Path::new(&folder_text),
+                // The Template dialog has no language radios; the template's
+                // own default stands.
+                None,
             ) {
                 dialog_create.close();
             }

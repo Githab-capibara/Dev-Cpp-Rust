@@ -5,6 +5,10 @@
 ## [Unreleased]
 
 ### Added
+- **Мастер New Project: список шаблонов и переключатель языка.** Список
+  `ListBox` с именами и описаниями шаблонов, радио C++/C project с
+  синхронизацией с шаблоном, чекбокс «Make default language» (пишет
+  `use_gpp`+`linker_cmd` в `.dev`), кнопка Help. ADR-22.
 - **Project Options: вкладки Files и Version.** Files — построчная таблица
   юнитов с переключателями Compile/Link (`apply_units` пишет флаги в
   `Project::units`); Version — редактор `VersionInfo` (четыре спина версии,
