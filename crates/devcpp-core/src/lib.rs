@@ -14,6 +14,7 @@ pub mod completion;
 pub mod config;
 pub mod debugger;
 pub mod diagnostics;
+pub mod export;
 pub mod format;
 pub mod makefile;
 pub mod mi;

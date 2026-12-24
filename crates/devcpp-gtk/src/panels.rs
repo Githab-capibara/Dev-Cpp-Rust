@@ -75,6 +75,11 @@ impl ProjectPanel {
         }
         self.view.expand_all();
     }
+
+    /// Empties the tree, for "Close Project" when no project remains open.
+    pub fn clear(&self) {
+        self.store.clear();
+    }
 }
 
 impl Default for ProjectPanel {

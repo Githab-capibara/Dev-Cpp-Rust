@@ -64,6 +64,8 @@ pub struct EditorConfig {
     pub autosave_enabled: bool,
     /// Auto-save interval in seconds; 0 disables the timer.
     pub autosave_interval: u16,
+    /// Read and write source files as UTF-8 (Dev-C++ "Use UTF-8 encoding").
+    pub utf8: bool,
 }
 
 impl Default for EditorConfig {
@@ -95,6 +97,7 @@ impl Default for EditorConfig {
             backup_count: 1,
             autosave_enabled: false,
             autosave_interval: 300,
+            utf8: true,
         }
     }
 }

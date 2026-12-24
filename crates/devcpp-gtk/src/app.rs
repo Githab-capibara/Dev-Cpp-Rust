@@ -11,7 +11,7 @@ use sourceview::prelude::*;
 use devcpp_core::build::{self, BuildJob, BuildMessage, RunMode};
 use devcpp_core::config::Config;
 use devcpp_core::debugger::Debugger;
-use devcpp_core::project::Project;
+use devcpp_core::project::{Project, Unit};
 use devcpp_core::symbols::SymbolIndex;
 use devcpp_core::templates;
 use devcpp_core::toolchain::Toolchain;
@@ -606,6 +606,84 @@ fn install_actions(app: &gtk::Application, ui: &Rc<Ui>, state: &Rc<RefCell<AppSt
         Box::new(move || print_active_editor(&ui_print, &state_print)),
     );
 
+    // File → Printer Setup. GTK4 has no standalone printer-properties dialog
+    // (the print dialog's Properties button covers it), so this runs the same
+    // print dialog — a documented deviation from `TPrinterSetup`.
+    let ui_setup = ui.clone();
+    let state_setup = state.clone();
+    add(
+        "printer-setup",
+        Box::new(move || print_active_editor(&ui_setup, &state_setup)),
+    );
+
+    // File → Save Project As / Close Project.
+    let ui_spas = ui.clone();
+    let state_spas = state.clone();
+    add(
+        "save-project-as",
+        Box::new(move || save_project_as(&ui_spas, &state_spas)),
+    );
+    let ui_cproj = ui.clone();
+    let state_cproj = state.clone();
+    add(
+        "close-project",
+        Box::new(move || close_project(&ui_cproj, &state_cproj)),
+    );
+
+    // File → New → Template: one action per built-in template.
+    for index in 0..templates::TEMPLATES.len() {
+        let ui_t = ui.clone();
+        let state_t = state.clone();
+        add(
+            &format!("new-template.{index}"),
+            Box::new(move || create_project_from_template(&ui_t, &state_t, index)),
+        );
+    }
+
+    // File → New → Class.
+    let ui_class = ui.clone();
+    let state_class = state.clone();
+    add(
+        "new-class",
+        Box::new(move || create_class_pair(&ui_class, &state_class)),
+    );
+
+    // File → Import/Export.
+    let ui_exhtml = ui.clone();
+    let state_exhtml = state.clone();
+    add(
+        "export-html",
+        Box::new(move || export_selection(&ui_exhtml, &state_exhtml, ExportFormat::Html)),
+    );
+    let ui_exrtf = ui.clone();
+    let state_exrtf = state.clone();
+    add(
+        "export-rtf",
+        Box::new(move || export_selection(&ui_exrtf, &state_exrtf, ExportFormat::Rtf)),
+    );
+    let ui_exlatex = ui.clone();
+    let state_exlatex = state.clone();
+    add(
+        "export-latex",
+        Box::new(move || export_selection(&ui_exlatex, &state_exlatex, ExportFormat::Latex)),
+    );
+    let ui_exproj = ui.clone();
+    let state_exproj = state.clone();
+    add(
+        "export-project-html",
+        Box::new(move || export_project_html(&ui_exproj, &state_exproj)),
+    );
+    let ui_impmsvc = ui.clone();
+    add(
+        "import-msvc",
+        Box::new(move || show_import_planned(&ui_impmsvc, "MSVC")),
+    );
+    let ui_imp_cb = ui.clone();
+    add(
+        "import-cb",
+        Box::new(move || show_import_planned(&ui_imp_cb, "Code::Blocks")),
+    );
+
     let ui_add_todo = ui.clone();
     let state_add_todo = state.clone();
     add(
@@ -1133,14 +1211,15 @@ fn install_actions(app: &gtk::Application, ui: &Rc<Ui>, state: &Rc<RefCell<AppSt
         Box::new(move || remove_project_file(&ui_rmfile, &state_rmfile)),
     );
 
-    // View menu toggles: (action name, current value of the field). The field
-    // is flipped, persisted and re-applied to every editor.
+    // View/Edit menu toggles: (action name, current value of the field). The
+    // field is flipped, persisted and re-applied to every editor.
     let macro_view: &[(&str, bool)] = &[
         ("toggle-word-wrap", state.borrow().config.editor.word_wrap),
         (
             "toggle-whitespace",
             state.borrow().config.editor.show_whitespace,
         ),
+        ("toggle-utf8", state.borrow().config.editor.utf8),
     ];
     for (name, current) in macro_view {
         let name_owned = (*name).to_string();
@@ -1160,6 +1239,8 @@ fn install_actions(app: &gtk::Application, ui: &Rc<Ui>, state: &Rc<RefCell<AppSt
                 cfg.word_wrap = next;
             } else if name_owned == "toggle-whitespace" {
                 cfg.show_whitespace = next;
+            } else if name_owned == "toggle-utf8" {
+                cfg.utf8 = next;
             }
             state_v.borrow_mut().config.editor = cfg.clone();
             let _ = state_v.borrow().config.save();
@@ -1437,8 +1518,22 @@ fn install_menu(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
 
     // --- File --------------------------------------------------------------
     let file_menu = gio::Menu::new();
-    file_menu.append(Some("_New Project…"), Some("win.new-project"));
-    file_menu.append(Some("_New File"), Some("win.new-file"));
+    // New ▸: Dev-C++'s File → New submenu. The Template submenu lists every
+    // built-in template and creates the project through the same path as the
+    // wizard; Class generates a header/source pair.
+    let new_menu = gio::Menu::new();
+    new_menu.append(Some("_Source File"), Some("win.new-file"));
+    new_menu.append(Some("_Project…"), Some("win.new-project"));
+    let template_menu = gio::Menu::new();
+    for (index, template) in templates::TEMPLATES.iter().enumerate() {
+        template_menu.append(
+            Some(template.name),
+            Some(&format!("win.new-template.{index}")),
+        );
+    }
+    new_menu.append_submenu(Some("_Template"), &template_menu);
+    new_menu.append(Some("_Class…"), Some("win.new-class"));
+    file_menu.append_submenu(Some("_New"), &new_menu);
     file_menu.append_item(&gio::MenuItem::new(None, Some("separator")));
     file_menu.append(Some("_Open…"), Some("win.open"));
     file_menu.append(Some("_Save"), Some("win.save"));
@@ -1446,6 +1541,9 @@ fn install_menu(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     file_menu.append(Some("Save A_ll"), Some("win.save-all"));
     file_menu.append(Some("_Close"), Some("win.close-tab"));
     file_menu.append(Some("Close All"), Some("win.close-all-tabs"));
+    file_menu.append_item(&gio::MenuItem::new(None, Some("separator")));
+    file_menu.append(Some("Save _Project As…"), Some("win.save-project-as"));
+    file_menu.append(Some("_Close Project"), Some("win.close-project"));
     file_menu.append_item(&gio::MenuItem::new(None, Some("separator")));
     // Reopen: the last projects, each with its own positional action.
     let recent = RECENT_SLOTS.with(|slot| slot.borrow().clone());
@@ -1460,9 +1558,23 @@ fn install_menu(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
             );
         }
         recent_menu.append_item(&gio::MenuItem::new(None, Some("separator")));
-        recent_menu.append(Some("_Clear List"), Some("win.clear-recent"));
+        recent_menu.append(Some("Clear _History"), Some("win.clear-recent"));
         file_menu.append_submenu(Some("Re_open"), &recent_menu);
     }
+    file_menu.append_item(&gio::MenuItem::new(None, Some("separator")));
+    file_menu.append(Some("Printer _Setup…"), Some("win.printer-setup"));
+    let importexport_menu = gio::Menu::new();
+    importexport_menu.append(Some("Export Selection to _HTML…"), Some("win.export-html"));
+    importexport_menu.append(Some("Export Selection to _RTF…"), Some("win.export-rtf"));
+    importexport_menu.append(Some("Export Selection to T_eX…"), Some("win.export-latex"));
+    importexport_menu.append(
+        Some("Export _Project to HTML…"),
+        Some("win.export-project-html"),
+    );
+    importexport_menu.append_item(&gio::MenuItem::new(None, Some("separator")));
+    importexport_menu.append(Some("_Import MSVC Project…"), Some("win.import-msvc"));
+    importexport_menu.append(Some("_Import Code::Blocks Project…"), Some("win.import-cb"));
+    file_menu.append_submenu(Some("_Import/Export"), &importexport_menu);
     file_menu.append_item(&gio::MenuItem::new(None, Some("separator")));
     file_menu.append(Some("_Print"), Some("win.print"));
     file_menu.append_item(&gio::MenuItem::new(None, Some("separator")));
@@ -1509,6 +1621,8 @@ fn install_menu(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     edit_menu.append(Some("Goto _Next Bookmark"), Some("win.edit-goto-bookmark"));
     edit_menu.append(Some("Add _To-Do"), Some("win.add-todo"));
     edit_menu.append(Some("_Swap Header/Source"), Some("win.swap-header-source"));
+    edit_menu.append_item(&gio::MenuItem::new(None, Some("separator")));
+    edit_menu.append(Some("Use _UTF-8 Encoding"), Some("win.toggle-utf8"));
     menu.append_submenu(Some("_Edit"), &edit_menu);
 
     // --- Search ------------------------------------------------------------
@@ -2495,7 +2609,24 @@ fn create_project_from_wizard(
         panels::show_error(&ui.window, "No template", "The chosen template is unknown.");
         return;
     };
-    match templates::create(template, &name, &folder) {
+    if adopt_project(ui, state, template, &name, &folder) {
+        dialog.close();
+    }
+}
+
+/// Creates `name.dev` from `template` under `folder`, loads it and adopts it
+/// into the window — the shared tail of the wizard and File → New → Template.
+///
+/// Returns whether the project was adopted, so the caller knows whether to
+/// close its dialog.
+fn adopt_project(
+    ui: &Rc<Ui>,
+    state: &Rc<RefCell<AppState>>,
+    template: &templates::Template,
+    name: &str,
+    folder: &Path,
+) -> bool {
+    match templates::create(template, name, folder) {
         Ok(dev_path) => match Project::load(&dev_path) {
             Ok(project) => {
                 ui.project_panel.set_project(&project);
@@ -2505,17 +2636,486 @@ fn create_project_from_wizard(
                 state.borrow_mut().project = Some(project);
                 refresh_todo(ui, state);
                 remember_project(ui, state, &dev_path);
-                dialog.close();
                 open_project_sources(ui, state);
+                true
             }
             Err(e) => {
                 panels::show_error(&ui.window, "Cannot open project", &e.to_string());
+                false
             }
         },
         Err(e) => {
             panels::show_error(&ui.window, "Cannot create project", &e.to_string());
+            false
         }
     }
+}
+
+/// File → New → Template: asks for the project name and folder, then creates
+/// the project through the same path as the wizard.
+fn create_project_from_template(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, index: usize) {
+    let Some(template) = templates::TEMPLATES.get(index) else {
+        return;
+    };
+    let dialog = gtk::Window::builder()
+        .title(format!("New project from “{}”", template.name))
+        .modal(true)
+        .transient_for(&ui.window)
+        .default_width(440)
+        .resizable(false)
+        .build();
+    panels::esc_close(&dialog);
+
+    let grid = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(12)
+        .margin_top(12)
+        .margin_bottom(12)
+        .margin_start(12)
+        .margin_end(12)
+        .build();
+    grid.append(&gtk::Label::new(Some("Project name")));
+    let name_entry = gtk::Entry::builder()
+        .activates_default(true)
+        .placeholder_text("my-project")
+        .build();
+    grid.append(&name_entry);
+    grid.append(&gtk::Label::new(Some("Location")));
+    let default_location = std::env::var("HOME")
+        .map(|home| Path::new(&home).join("projects"))
+        .unwrap_or_else(|_| PathBuf::from("projects"));
+    let folder_entry = gtk::Entry::builder()
+        .placeholder_text("~/projects")
+        .text(default_location.display().to_string())
+        .build();
+    grid.append(&folder_entry);
+
+    let content = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .build();
+    let header = gtk::HeaderBar::builder().build();
+    let cancel = gtk::Button::with_label("Cancel");
+    let create = gtk::Button::with_label("Create");
+    create.add_css_class("suggested-action");
+    header.pack_start(&cancel);
+    header.pack_end(&create);
+    dialog.set_titlebar(Some(&header));
+    content.append(&grid);
+    dialog.set_child(Some(&content));
+
+    let dialog_cancel = dialog.clone();
+    cancel.connect_clicked(move |_| dialog_cancel.close());
+    let dialog_create = dialog.clone();
+    let name_create = name_entry.clone();
+    let folder_create = folder_entry.clone();
+    let ui_create = Rc::clone(ui);
+    let state_create = Rc::clone(state);
+    let create_trigger = {
+        let ui_create = Rc::clone(&ui_create);
+        let state_create = Rc::clone(&state_create);
+        let dialog_create = dialog_create.clone();
+        let name_create = name_create.clone();
+        let folder_create = folder_create.clone();
+        move || {
+            let name = name_create.text().trim().to_string();
+            if name.is_empty() || name.contains('/') || name.contains('\\') {
+                panels::show_error(
+                    &ui_create.window,
+                    "Invalid name",
+                    "The project name must be non-empty and free of path separators.",
+                );
+                return;
+            }
+            let folder_text = folder_create.text().trim().to_string();
+            if folder_text.is_empty() {
+                panels::show_error(&ui_create.window, "No location", "Choose a folder.");
+                return;
+            }
+            if adopt_project(
+                &ui_create,
+                &state_create,
+                template,
+                &name,
+                Path::new(&folder_text),
+            ) {
+                dialog_create.close();
+            }
+        }
+    };
+    create.connect_clicked({
+        let trigger = create_trigger.clone();
+        move |_| trigger()
+    });
+    name_entry.connect_activate(move |_| create_trigger());
+
+    dialog.present();
+}
+
+/// The header Dev-C++'s "New → Class" generates for `name`.
+#[must_use]
+fn class_header(name: &str) -> String {
+    let guard = name.to_ascii_uppercase();
+    format!(
+        "// {name}.h\n\
+         #ifndef {guard}_H\n\
+         #define {guard}_H\n\
+         \n\
+         class {name} {{\n\
+         public:\n\
+         \t{name}();\n\
+         \t~{name}();\n\
+         }};\n\
+         \n\
+         #endif // {guard}_H\n"
+    )
+}
+
+/// The implementation file Dev-C++'s "New → Class" generates for `name`.
+#[must_use]
+fn class_source(name: &str) -> String {
+    format!(
+        "// {name}.cpp\n\
+         #include \"{name}.h\"\n\
+         \n\
+         {name}::{name}() {{\n\
+         }}\n\
+         \n\
+         {name}::~{name}() {{\n\
+         }}\n"
+    )
+}
+
+/// File → New → Class: writes a `Name.h`/`Name.cpp` pair into the project
+/// folder (or the active file's folder), registers both units and opens them.
+fn create_class_pair(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
+    let dialog = gtk::Window::builder()
+        .title("New class")
+        .modal(true)
+        .transient_for(&ui.window)
+        .default_width(360)
+        .resizable(false)
+        .build();
+    panels::esc_close(&dialog);
+
+    let grid = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(12)
+        .margin_top(12)
+        .margin_bottom(12)
+        .margin_start(12)
+        .margin_end(12)
+        .build();
+    grid.append(&gtk::Label::new(Some("Class name")));
+    let name_entry = gtk::Entry::builder()
+        .activates_default(true)
+        .placeholder_text("MyClass")
+        .build();
+    grid.append(&name_entry);
+
+    let content = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .build();
+    let header = gtk::HeaderBar::builder().build();
+    let cancel = gtk::Button::with_label("Cancel");
+    let create = gtk::Button::with_label("Create");
+    create.add_css_class("suggested-action");
+    header.pack_start(&cancel);
+    header.pack_end(&create);
+    dialog.set_titlebar(Some(&header));
+    content.append(&grid);
+    dialog.set_child(Some(&content));
+
+    let dialog_cancel = dialog.clone();
+    cancel.connect_clicked(move |_| dialog_cancel.close());
+    let dialog_create = dialog.clone();
+    let name_create = name_entry.clone();
+    let ui_create = Rc::clone(ui);
+    let state_create = Rc::clone(state);
+    let create_trigger = {
+        let ui_create = Rc::clone(&ui_create);
+        let state_create = Rc::clone(&state_create);
+        let dialog_create = dialog_create.clone();
+        let name_create = name_create.clone();
+        move || {
+            let name = name_create.text().trim().to_string();
+            if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                panels::show_error(
+                    &ui_create.window,
+                    "Invalid class name",
+                    "The class name must be a non-empty identifier.",
+                );
+                return;
+            }
+            // Target folder: the open project's, else the active file's,
+            // else the home directory.
+            let folder = {
+                let app_state = state_create.borrow();
+                app_state
+                    .project
+                    .as_ref()
+                    .map(|project| project.directory())
+                    .or_else(|| {
+                        current_editor(&ui_create, &state_create).map(|editor| {
+                            editor
+                                .path
+                                .borrow()
+                                .parent()
+                                .filter(|p| !p.as_os_str().is_empty())
+                                .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+                        })
+                    })
+                    .unwrap_or_else(|| PathBuf::from("."))
+            };
+            let header_path = folder.join(format!("{name}.h"));
+            let source_path = folder.join(format!("{name}.cpp"));
+            if header_path.exists() || source_path.exists() {
+                panels::show_error(
+                    &ui_create.window,
+                    "Class exists",
+                    &format!(
+                        "{} or {} already exists.",
+                        header_path.display(),
+                        source_path.display()
+                    ),
+                );
+                return;
+            }
+            if let Err(e) = std::fs::write(&header_path, class_header(&name)) {
+                panels::show_error(&ui_create.window, "Cannot write class", &e.to_string());
+                return;
+            }
+            if let Err(e) = std::fs::write(&source_path, class_source(&name)) {
+                panels::show_error(&ui_create.window, "Cannot write class", &e.to_string());
+                return;
+            }
+            // Register both units in the open project and rebuild the tree.
+            {
+                let mut app_state = state_create.borrow_mut();
+                if let Some(project) = app_state.project.as_mut() {
+                    project.add_unit(Unit {
+                        file_name: format!("{name}.h"),
+                        folder: String::new(),
+                        compile: false,
+                        compile_cpp: None,
+                        link: false,
+                        ..Unit::default()
+                    });
+                    project.add_unit(Unit {
+                        file_name: format!("{name}.cpp"),
+                        folder: String::new(),
+                        compile: true,
+                        compile_cpp: Some(true),
+                        link: true,
+                        ..Unit::default()
+                    });
+                    let _ = project.save();
+                }
+            }
+            {
+                let app_state = state_create.borrow();
+                if let Some(project) = app_state.project.as_ref() {
+                    ui_create.project_panel.set_project(project);
+                }
+            }
+            dialog_create.close();
+            open_file(&ui_create, &state_create, &header_path);
+            open_file(&ui_create, &state_create, &source_path);
+            panels::set_status(&ui_create.statusbar, "Class created");
+        }
+    };
+    create.connect_clicked({
+        let trigger = create_trigger.clone();
+        move |_| trigger()
+    });
+    name_entry.connect_activate(move |_| create_trigger());
+
+    dialog.present();
+}
+
+/// File → Save Project As: writes the `.dev` file to a new location and
+/// adopts the new name, like `TProject::SaveAs` in the original.
+fn save_project_as(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
+    let Some(project) = state.borrow().project.clone() else {
+        panels::show_info(&ui.window, "No project", "Open or create a project first.");
+        return;
+    };
+    let dialog = gtk::FileChooserNative::builder()
+        .title("Save Project As")
+        .action(gtk::FileChooserAction::Save)
+        .transient_for(&ui.window)
+        .modal(true)
+        .build();
+    let _ = dialog.set_file(&gio::File::for_path(&project.file_name));
+    let ui_save = Rc::clone(ui);
+    let state_save = Rc::clone(state);
+    dialog.connect_response(move |dialog, response| {
+        if response == gtk::ResponseType::Accept {
+            if let (Some(path), Some(mut project)) = (
+                dialog.file().and_then(|f| f.path()),
+                state_save.borrow().project.clone(),
+            ) {
+                project.name = path
+                    .file_stem()
+                    .map(|stem| stem.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "Untitled".to_string());
+                project.file_name = path;
+                match project.save() {
+                    Ok(()) => {
+                        let new_path = project.file_name.clone();
+                        state_save.borrow_mut().project = Some(project);
+                        ui_save
+                            .project_panel
+                            .set_project(state_save.borrow().project.as_ref().expect("just saved"));
+                        remember_project(&ui_save, &state_save, &new_path);
+                        panels::set_status(&ui_save.statusbar, "Project saved");
+                    }
+                    Err(e) => {
+                        panels::show_error(&ui_save.window, "Cannot save project", &e.to_string())
+                    }
+                }
+            }
+        }
+        dialog.destroy();
+    });
+    dialog.show();
+}
+
+/// File → Close Project: forgets the project model and empties the tree.
+/// Open editors stay open, like in Dev-C++.
+fn close_project(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
+    if state.borrow().project.is_none() {
+        panels::show_info(
+            &ui.window,
+            "No project",
+            "There is no open project to close.",
+        );
+        return;
+    }
+    state.borrow_mut().project = None;
+    ui.project_panel.clear();
+    panels::set_status(&ui.statusbar, "Project closed");
+}
+
+/// The three formats File → Import/Export offers for the selection.
+enum ExportFormat {
+    /// HTML with the selection in a `<pre>` block.
+    Html,
+    /// Monospaced RTF.
+    Rtf,
+    /// LaTeX `verbatim` environment.
+    Latex,
+}
+
+/// Writes `body` to a file chosen through a save dialog, appending `extension`
+/// when the picked name lacks it, and reports the outcome on the status bar.
+fn write_exported_file(
+    ui: &Rc<Ui>,
+    dialog: &gtk::FileChooserNative,
+    body: String,
+    extension: &str,
+) {
+    let Some(path) = dialog.file().and_then(|f| f.path()) else {
+        return;
+    };
+    let target = if path.extension().is_some_and(|e| e == extension) {
+        path
+    } else {
+        path.with_extension(extension)
+    };
+    match std::fs::write(&target, body) {
+        Ok(()) => panels::set_status(&ui.statusbar, &format!("Exported to {}", target.display())),
+        Err(e) => panels::show_error(&ui.window, "Cannot export", &e.to_string()),
+    }
+}
+
+/// File → Import/Export → Export selection to HTML/RTF/TeX. With no selection
+/// the whole file is exported.
+fn export_selection(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, format: ExportFormat) {
+    let Some(editor) = current_editor(ui, state) else {
+        panels::show_info(&ui.window, "No editor", "Open a source file first.");
+        return;
+    };
+    let (start, end) = editor.selection_bounds();
+    let text = if start.offset() == end.offset() {
+        editor.text()
+    } else {
+        editor.buffer().text(&start, &end, false).to_string()
+    };
+    let (title, extension, body) = match format {
+        ExportFormat::Html => (
+            "Export selection to HTML",
+            "html",
+            devcpp_core::export::selection_to_html(&text),
+        ),
+        ExportFormat::Rtf => (
+            "Export selection to RTF",
+            "rtf",
+            devcpp_core::export::selection_to_rtf(&text),
+        ),
+        ExportFormat::Latex => (
+            "Export selection to TeX",
+            "tex",
+            devcpp_core::export::selection_to_latex(&text),
+        ),
+    };
+    let dialog = gtk::FileChooserNative::builder()
+        .title(title)
+        .action(gtk::FileChooserAction::Save)
+        .transient_for(&ui.window)
+        .modal(true)
+        .build();
+    let ui_export = Rc::clone(ui);
+    dialog.connect_response(move |dialog, response| {
+        if response == gtk::ResponseType::Accept {
+            write_exported_file(&ui_export, dialog, body.clone(), extension);
+        }
+        dialog.destroy();
+    });
+    dialog.show();
+}
+
+/// File → Import/Export → Export Project to HTML: one page per project unit.
+fn export_project_html(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
+    let Some(project) = state.borrow().project.clone() else {
+        panels::show_info(&ui.window, "No project", "Open or create a project first.");
+        return;
+    };
+    let mut units: Vec<(String, String)> = Vec::new();
+    for unit in &project.units {
+        let path = unit.absolute_path(&project.directory());
+        let code = std::fs::read_to_string(&path).unwrap_or_default();
+        units.push((unit.file_name.clone(), code));
+    }
+    let body = devcpp_core::export::project_to_html(&project.name, &units);
+    let dialog = gtk::FileChooserNative::builder()
+        .title("Export project to HTML")
+        .action(gtk::FileChooserAction::Save)
+        .transient_for(&ui.window)
+        .modal(true)
+        .build();
+    let ui_export = Rc::clone(ui);
+    dialog.connect_response(move |dialog, response| {
+        if response == gtk::ResponseType::Accept {
+            write_exported_file(&ui_export, dialog, body.clone(), "html");
+        }
+        dialog.destroy();
+    });
+    dialog.show();
+}
+
+/// File → Import/Export → Import MSVC / Code::Blocks: the menu entries match
+/// Dev-C++ 6.3; the conversion itself is planned for a later phase (report
+/// §11.2 defers it to P2), so the action explains that instead of failing
+/// silently.
+fn show_import_planned(ui: &Rc<Ui>, kind: &str) {
+    panels::show_info(
+        &ui.window,
+        &format!("Import {kind}"),
+        &format!(
+            "Importing {kind} projects is planned for a later phase; \
+             the menu entry matches Dev-C++ 6.3."
+        ),
+    );
 }
 
 /// Closes the still-empty startup tabs once real files take over.

@@ -5,6 +5,23 @@
 ## [Unreleased]
 
 ### Added
+- **File → New ▸: подменю оригинала.** Source File / Project… / Template ▸ /
+  Class…. Подменю Template перечисляет все десять шаблонов и создаёт проект
+  через тот же хвост `adopt_project`, что и мастер; Class… генерирует пару
+  `Name.h`/`Name.cpp` (guard по имени, конструктор/деструктор), регистрирует
+  оба юнита в открытом проекте и открывает их во вкладках.
+- **File: Save Project As…, Close Project, Printer Setup…, Clear History.**
+  Save Project As переписывает `.dev` на новом пути с новым именем проекта;
+  Close Project обнуляет модель и дерево, редакторы остаются; Printer Setup
+  запускает диалог печати (GTK4 не имеет отдельной формы свойств принтера —
+  ADR-17). Пункт Reopen переименован в Clear History по оригиналу.
+- **File → Import/Export.** Экспорт выделения в HTML/RTF/Tex (без выделения —
+  весь файл) и проект в HTML одной страницей; форматирование — чистые функции
+  `devcpp_core::export` с пятью тестами. Пункты импорта MSVC и Code::Blocks
+  существуют и сообщают, что конвертация Planned для следующего этапа (ADR-17).
+- **Edit → Use UTF-8 Encoding.** Stateful-тоггл `win.toggle-utf8` поверх
+  нового поля `EditorConfig.utf8`: переключение, персист и повторное
+  применение ко всем редакторам одним циклом с word-wrap/whitespace.
 - **Тулбар из восьми панелей с селектором компилятора.** `build_toolbar`
   разбит на панели Main / Compile and Run / Project / Edit / Search /
   Specials / Compilers / Classes с вертикальными сепараторами — структура
