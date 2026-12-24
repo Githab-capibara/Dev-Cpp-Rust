@@ -26,3 +26,4 @@
 | [17. П1-меню: экспорт в core, импорт — заглушка, Printer Setup — диалог печати](17-p1-menu-completion-export-import-printer.md) | Чистые функции экспорта в `devcpp-core`, пункты импорта с честным сообщением, UTF-8-тоггл в Edit | Accepted |
 | [18. П1-батч B: Editor Options — шесть вкладок, сниппеты и живая палитра](18-p1-editor-options-six-tabs.md) | Colors → `devcpp-custom.xml` + live preview, Snippets → позиционные действия меню, completion-настройки в `CompletionPrefs` | Accepted |
 | [19. Welcome-страница покидает ноутбук; dev-хуки `DEVCP_OPEN_ACTION`/`DEVCP_TAB`](19-welcome-page-lifecycle-and-dev-hooks.md) | Индекс страницы == индекс редактора; внешняя активация действий через окружение (D-Bus-экспорт пуст) | Accepted |
+| [20. П1-батч C: Compiler Options — Directories/Programs и панель описания](20-p1-compiler-options-directories-programs.md) | Директории в `ProjectOptions`, пути тулчейна в три потребителя, help-тексты 25 опций в core | Accepted |

@@ -41,8 +41,9 @@ pub(crate) struct AppState {
     debugger: Option<Debugger>,
     /// User configuration.
     pub(crate) config: Config,
-    /// The detected toolchain.
-    toolchain: Toolchain,
+    /// The detected toolchain. Programs overrides land here so launch paths
+    /// (debugger, make, profiler) honour the edited commands.
+    pub(crate) toolchain: Toolchain,
 }
 
 impl AppState {

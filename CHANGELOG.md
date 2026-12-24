@@ -5,6 +5,12 @@
 ## [Unreleased]
 
 ### Added
+- **Compiler Options: вкладки Directories и Programs + панель описания.**
+  Директории include/library/resource правятся построчно и склеиваются в
+  `ProjectOptions::includes/libs/resource_includes`; Programs (C/C++/
+  Linker/Debugger/Make/Profiler) пишет проектные команды, `Config::build`
+  и `AppState::toolchain` одновременно; клик по строке опции ставит её
+  help-текст (`OptionDef::description`, +1 тест ядра). ADR-20.
 - **Dev-хуки `DEVCP_OPEN_ACTION`/`DEVCP_TAB` для живой верификации.**
   D-Bus-экспорт `org.gtk.Actions` у GTK 4.24.2 пуст (проверено
   минимальным python-gi приложением), а `Notebook` не имеет привязки

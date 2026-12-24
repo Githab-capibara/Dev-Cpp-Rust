@@ -25,6 +25,9 @@ pub struct OptionDef {
     pub is_linker: bool,
     /// Dropdown choices; index 0 is always the blank "not selected" entry.
     pub choices: &'static [&'static str],
+    /// One-line help text shown in the description panel of
+    /// `CompOptionsFrm` when the option row is clicked.
+    pub description: &'static str,
 }
 
 impl OptionDef {
@@ -96,6 +99,7 @@ const fn d(
     is_cpp: bool,
     is_linker: bool,
     choices: &'static [&'static str],
+    description: &'static str,
 ) -> OptionDef {
     OptionDef {
         id,
@@ -104,6 +108,7 @@ const fn d(
         is_cpp,
         is_linker,
         choices,
+        description,
     }
 }
 
@@ -113,36 +118,236 @@ const fn d(
 /// persists, so entries must never be reordered — only appended to.
 pub const OPTION_DEFS: &[OptionDef] = &[
     // --- C options -------------------------------------------------------
-    d("ANSIC", "-ansi", true, true, false, &[]),
-    d("NOASM", "-fno-asm", true, true, false, &[]),
-    d("TRADITIONAL", "-traditional-cpp", true, true, false, &[]),
+    d(
+        "ANSIC",
+        "-ansi",
+        true,
+        true,
+        false,
+        &[],
+        "Generates ANSI-compatible code; some GNU extensions become errors.",
+    ),
+    d(
+        "NOASM",
+        "-fno-asm",
+        true,
+        true,
+        false,
+        &[],
+        "Disables the assembler keywords asm, inline and typeof so they can be used as identifiers.",
+    ),
+    d(
+        "TRADITIONAL",
+        "-traditional-cpp",
+        true,
+        true,
+        false,
+        &[],
+        "Makes the preprocessor act in a more traditional (K&R) way.",
+    ),
     // --- Code generation --------------------------------------------------
-    d("ARCH", "-march=", true, true, false, ARCH),
-    d("TUNE", "-mtune=", true, true, false, ARCH),
-    d("BUILTINPROC", "-m", true, true, false, BUILTIN),
-    d("OPTIMIZE", "-O", true, true, false, OPTIMIZE),
-    d("PTRWIDTH", "-m", true, true, true, PTRWIDTH),
-    d("STD", "-std=", true, true, false, STD),
+    d(
+        "ARCH",
+        "-march=",
+        true,
+        true,
+        false,
+        ARCH,
+        "Generates code for the specified target architecture.",
+    ),
+    d(
+        "TUNE",
+        "-mtune=",
+        true,
+        true,
+        false,
+        ARCH,
+        "Tunes the code for the specified CPU without restricting the architecture.",
+    ),
+    d(
+        "BUILTINPROC",
+        "-m",
+        true,
+        true,
+        false,
+        BUILTIN,
+        "Enables builtin processor support (MMX, SSE, AVX and friends).",
+    ),
+    d(
+        "OPTIMIZE",
+        "-O",
+        true,
+        true,
+        false,
+        OPTIMIZE,
+        "Optimisation level; higher levels trade debugging fidelity for speed.",
+    ),
+    d(
+        "PTRWIDTH",
+        "-m",
+        true,
+        true,
+        true,
+        PTRWIDTH,
+        "Width of pointers; changing it changes the data model.",
+    ),
+    d(
+        "STD",
+        "-std=",
+        true,
+        true,
+        false,
+        STD,
+        "Language dialect the sources are compiled as.",
+    ),
     // --- Warnings ---------------------------------------------------------
-    d("WARNING", "-w", true, true, false, &[]),
-    d("WARNINGPLUS", "-Wall", true, true, false, &[]),
-    d("WARNINGEX", "-Wextra", true, true, false, &[]),
-    d("ISOCONFORM", "-pedantic", true, true, false, &[]),
-    d("SYNTAXONLY", "-fsyntax-only", true, true, false, &[]),
-    d("TREATASERROR", "-Werror", true, true, false, &[]),
-    d("FAILONFIRST", "-Wfatal-errors", true, true, false, &[]),
+    d(
+        "WARNING",
+        "-w",
+        true,
+        true,
+        false,
+        &[],
+        "Suppresses all warning messages.",
+    ),
+    d(
+        "WARNINGPLUS",
+        "-Wall",
+        true,
+        true,
+        false,
+        &[],
+        "Turns on most warning messages.",
+    ),
+    d(
+        "WARNINGEX",
+        "-Wextra",
+        true,
+        true,
+        false,
+        &[],
+        "Turns on even more warning messages (-Wextra).",
+    ),
+    d(
+        "ISOCONFORM",
+        "-pedantic",
+        true,
+        true,
+        false,
+        &[],
+        "Issues all the warnings demanded by strict ISO conformance.",
+    ),
+    d(
+        "SYNTAXONLY",
+        "-fsyntax-only",
+        true,
+        true,
+        false,
+        &[],
+        "Checks the syntax only, without generating any code.",
+    ),
+    d(
+        "TREATASERROR",
+        "-Werror",
+        true,
+        true,
+        false,
+        &[],
+        "Makes all warnings into errors.",
+    ),
+    d(
+        "FAILONFIRST",
+        "-Wfatal-errors",
+        true,
+        true,
+        false,
+        &[],
+        "Stops compilation after the first error encountered.",
+    ),
     // --- Profiling --------------------------------------------------------
-    d("PROFILE", "-pg", true, true, true, &[]),
+    d(
+        "PROFILE",
+        "-pg",
+        true,
+        true,
+        true,
+        &[],
+        "Adds profiling support so gprof can measure the program.",
+    ),
     // --- Linker -----------------------------------------------------------
-    d("OBJC", "-lobjc", false, false, true, &[]),
-    d("DEBUG", "-g3", true, true, true, &[]),
-    d("NOLIBS", "-nostdlib", true, true, true, &[]),
-    d("WIN32", "-mwindows", true, true, true, &[]),
-    d("STRIP", "-s", false, false, true, &[]),
+    d(
+        "OBJC",
+        "-lobjc",
+        false,
+        false,
+        true,
+        &[],
+        "Links the Objective-C runtime library.",
+    ),
+    d(
+        "DEBUG",
+        "-g3",
+        true,
+        true,
+        true,
+        &[],
+        "Produces debugging information, including macro definitions.",
+    ),
+    d(
+        "NOLIBS",
+        "-nostdlib",
+        true,
+        true,
+        true,
+        &[],
+        "Does not use the standard system libraries and start files.",
+    ),
+    d(
+        "WIN32",
+        "-mwindows",
+        true,
+        true,
+        true,
+        &[],
+        "GUI application: hides the console window on Windows.",
+    ),
+    d(
+        "STRIP",
+        "-s",
+        false,
+        false,
+        true,
+        &[],
+        "Removes all symbol and relocation information from the output.",
+    ),
     // --- Output -----------------------------------------------------------
-    d("MEM", "-fverbose-asm", true, true, false, &[]),
-    d("ASSEMBLY", "-S", true, true, false, &[]),
-    d("PIPES", "-pipe", true, true, false, &[]),
+    d(
+        "MEM",
+        "-fverbose-asm",
+        true,
+        true,
+        false,
+        &[],
+        "Produces verbose assembly listings with memory information.",
+    ),
+    d(
+        "ASSEMBLY",
+        "-S",
+        true,
+        true,
+        false,
+        &[],
+        "Stops after the assembly stage and keeps the .s files.",
+    ),
+    d(
+        "PIPES",
+        "-pipe",
+        true,
+        true,
+        false,
+        &[],
+        "Uses pipes between compilation stages instead of temporary files.",
+    ),
 ];
 
 /// `-march=` / `-mtune=` target architecture choices (Dev-C++ `devCFG.pas`).
@@ -273,6 +478,19 @@ mod tests {
             v[i] = *val;
         }
         v
+    }
+
+    /// Every option carries a help text: the description panel of
+    /// `CompOptionsFrm` stays empty otherwise.
+    #[test]
+    fn every_option_has_a_description() {
+        for def in OPTION_DEFS {
+            assert!(
+                !def.description.trim().is_empty(),
+                "option {} has no description",
+                def.id
+            );
+        }
     }
 
     #[test]
