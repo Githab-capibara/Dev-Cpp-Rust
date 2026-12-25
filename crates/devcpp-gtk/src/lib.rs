@@ -8,6 +8,7 @@
 
 #![allow(deprecated, missing_docs)]
 
+pub mod bookmark_gutter;
 pub mod editor;
 pub mod panels;
 #[path = "shortcuts.rs"]

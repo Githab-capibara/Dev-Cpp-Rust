@@ -29,3 +29,4 @@
 | [20. П1-батч C: Compiler Options — Directories/Programs и панель описания](20-p1-compiler-options-directories-programs.md) | Директории в `ProjectOptions`, пути тулчейна в три потребителя, help-тексты 25 опций в core | Accepted |
 | [21. П1-батч D: Project Options — Files и Version](21-p1-project-options-files-version.md) | Юнит-флаги Compile/Link построчно + `apply_units`; редактор `VersionInfo` из виджетов | Accepted |
 | [22. П1-батч E: мастер New Project — список шаблонов и переключатель языка](22-p1-new-project-wizard.md) | Список шаблонов с описаниями, радио C/C++ с синком, «Make default language» пишет `use_gpp`+`linker_cmd` | Accepted |
+| [23. П1-батч F: нумерованные закладки 0–9 — слот в имени метки, цифра в gutter](23-p1-batch-f-numbered-bookmarks.md) | Слот-номер в имени буферной метки, stateless-рендерер цифры в левой колонке (-40), подменю Toggle/Goto 0–9 | Accepted |

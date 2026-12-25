@@ -12,6 +12,7 @@
 #![allow(deprecated)]
 
 mod app;
+mod bookmark_gutter;
 mod compiler_options_dialog;
 mod editor;
 mod panels;

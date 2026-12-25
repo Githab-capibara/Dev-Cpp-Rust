@@ -5,6 +5,15 @@
 ## [Unreleased]
 
 ### Added
+- **Нумерованные закладки 0–9: слоты, подменю Toggle/Goto и цифра в
+  gutter'е.** Слот едет в имени буферной метки (`BOOKMARK_CATEGORY`),
+  stateless-рендерер `bookmark_gutter` красит цифру в левой колонке
+  (позиция -40, левее номеров строк); `toggle_bookmark_slot` переносит
+  слот с вытеснением occupant'а, `toggle_bookmark` берёт первый свободный
+  (одиннадцатая — отказ); Edit получает подменю «Toggle _Bookmark» /
+  «Goto _Bookmark» 0–9, Ctrl+B/Ctrl+Shift+B и тулбар остаются
+  безномера́ными; `DEVCP_OPEN_ACTION=<action>::<n>` передаёт i32-параметр.
+  +5 тестов (15 в `bookmarks`). ADR-23.
 - **Мастер New Project: список шаблонов и переключатель языка.** Список
   `ListBox` с именами и описаниями шаблонов, радио C++/C project с
   синхронизацией с шаблоном, чекбокс «Make default language» (пишет

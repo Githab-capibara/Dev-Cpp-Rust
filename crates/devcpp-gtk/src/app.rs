@@ -420,13 +420,23 @@ fn build_ui(app: &gtk::Application) {
     // Dev hook: `DEVCP_OPEN_ACTION=editor-config` activates a `win.` action
     // once right after startup, so dialogs can be verified by screenshot
     // without a pointer — Hyprland has no click injection and GTK 4.24 does
-    // not export window actions over D-Bus in this environment.
+    // not export window actions over D-Bus in this environment. A `::n`
+    // suffix feeds the action an i32 parameter, as the bookmark slots need.
     if let Ok(action) = std::env::var("DEVCP_OPEN_ACTION") {
         if !action.is_empty() {
+            let (name, parameter) = match action.split_once("::") {
+                Some((name, parameter)) => (name.to_string(), parameter),
+                None => (action.as_str().to_string(), ""),
+            };
+            let value = parameter.parse::<i32>().ok().map(glib::Variant::from);
             let window = ui.window.clone();
             glib::timeout_add_local_once(std::time::Duration::from_millis(400), move || {
-                gtk::prelude::WidgetExt::activate_action(&window, &format!("win.{action}"), None)
-                    .ok();
+                gtk::prelude::WidgetExt::activate_action(
+                    &window,
+                    &format!("win.{name}"),
+                    value.as_ref(),
+                )
+                .ok();
             });
         }
     }
@@ -518,6 +528,15 @@ fn install_actions(app: &gtk::Application, ui: &Rc<Ui>, state: &Rc<RefCell<AppSt
     let add = |name: &str, handler: Box<dyn Fn()>| {
         let action = gio::SimpleAction::new(name, None);
         action.connect_activate(move |_, _| handler());
+        group.add_action(&action);
+    };
+    // Numbered bookmarks (0–9) arrive as `i32` parameters from the submenus.
+    let add_param = |name: &str, handler: Box<dyn Fn(i32)>| {
+        let action = gio::SimpleAction::new(name, Some(glib::VariantTy::INT32));
+        action.connect_activate(move |_, parameter| {
+            let slot = parameter.and_then(|p| p.get::<i32>()).unwrap_or_default();
+            handler(slot);
+        });
         group.add_action(&action);
     };
 
@@ -789,6 +808,38 @@ fn install_actions(app: &gtk::Application, ui: &Rc<Ui>, state: &Rc<RefCell<AppSt
                 match editor.next_bookmark() {
                     Some(line) => editor.goto_line(line),
                     None => panels::set_status(&ui_gmark.statusbar, "No bookmark in this file"),
+                }
+            }
+        }),
+    );
+    let ui_tslot = ui.clone();
+    let state_tslot = state.clone();
+    add_param(
+        "toggle-bookmark-slot",
+        Box::new(move |slot| {
+            if let Some(editor) = current_editor(&ui_tslot, &state_tslot) {
+                let line = editor.cursor_line();
+                let message = editor.toggle_bookmark_slot(line, slot as u8);
+                let total = editor.bookmarks().len();
+                panels::set_status(
+                    &ui_tslot.statusbar,
+                    &format!("{message} — {total} bookmark(s) in this file"),
+                );
+            }
+        }),
+    );
+    let ui_gslot = ui.clone();
+    let state_gslot = state.clone();
+    add_param(
+        "goto-bookmark-slot",
+        Box::new(move |slot| {
+            if let Some(editor) = current_editor(&ui_gslot, &state_gslot) {
+                match editor.goto_bookmark_slot(slot as u8) {
+                    Some(line) => editor.goto_line(line),
+                    None => panels::set_status(
+                        &ui_gslot.statusbar,
+                        &format!("Bookmark {slot} is empty"),
+                    ),
                 }
             }
         }),
@@ -1636,10 +1687,24 @@ fn install_menu(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     append_snippet_menu(&edit_menu, ui, state);
     edit_menu.append(Some("Complete _Code"), Some("win.complete"));
     edit_menu.append_item(&gio::MenuItem::new(None, Some("separator")));
-    // Dev-C++ files these under Edit → Bookmarks (F2 / Shift+F2), and keeps
-    // the breakpoint in the Debug menu only.
-    edit_menu.append(Some("Toggle _Bookmark"), Some("win.toggle-bookmark"));
-    edit_menu.append(Some("Goto _Next Bookmark"), Some("win.edit-goto-bookmark"));
+    // Dev-C++ numbers the bookmarks 0–9 and offers both operations as
+    // submenus; the unnumbered toggle/next stay on Ctrl+B / Ctrl+Shift+B and
+    // on the toolbar, and keep the breakpoint in the Debug menu only.
+    let toggle_sub = gio::Menu::new();
+    let goto_sub = gio::Menu::new();
+    for slot in 0..=9 {
+        let label = slot.to_string();
+        toggle_sub.append(
+            Some(&label),
+            Some(&format!("win.toggle-bookmark-slot::{slot}")),
+        );
+        goto_sub.append(
+            Some(&label),
+            Some(&format!("win.goto-bookmark-slot::{slot}")),
+        );
+    }
+    edit_menu.append_submenu(Some("Toggle _Bookmark"), &toggle_sub);
+    edit_menu.append_submenu(Some("Goto _Bookmark"), &goto_sub);
     edit_menu.append(Some("Add _To-Do"), Some("win.add-todo"));
     edit_menu.append(Some("_Swap Header/Source"), Some("win.swap-header-source"));
     edit_menu.append_item(&gio::MenuItem::new(None, Some("separator")));

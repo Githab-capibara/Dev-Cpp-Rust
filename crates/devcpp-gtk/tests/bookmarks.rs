@@ -101,6 +101,67 @@ fn goto_bookmark_lands_where_the_list_says() {
     assert_eq!(editor.cursor_line(), 3);
 }
 
+/// The numbered bookmarks of the report: Dev-C++ offers ten slots, each
+/// holding one line, and the gutter paints the slot digit.
+#[gtk::test]
+fn a_numbered_slot_toggles_and_gotos() {
+    let editor = editor_of("a\nb\nc\n");
+    let message = editor.toggle_bookmark_slot(2, 3);
+    assert!(
+        message.contains('3'),
+        "the message names the slot: {message}"
+    );
+    assert_eq!(editor.goto_bookmark_slot(3), Some(2));
+    assert_eq!(
+        editor.toggle_bookmark_slot(2, 3),
+        "Removed bookmark 3 on line 2",
+        "the same slot on the same line toggles off"
+    );
+    assert_eq!(editor.goto_bookmark_slot(3), None);
+}
+
+#[gtk::test]
+fn the_unnumbered_toggle_takes_the_first_free_slot() {
+    let editor = editor_of("a\nb\nc\n");
+    editor.toggle_bookmark_slot(2, 7);
+    editor.toggle_bookmark(1);
+    assert_eq!(editor.goto_bookmark_slot(0), Some(1), "slot 0 was free");
+    assert_eq!(editor.goto_bookmark_slot(7), Some(2), "slot 7 kept");
+}
+
+#[gtk::test]
+fn a_slot_moves_to_the_new_line_and_leaves_the_old() {
+    let editor = editor_of("a\nb\nc\n");
+    editor.toggle_bookmark_slot(1, 5);
+    editor.toggle_bookmark_slot(3, 5);
+    assert_eq!(editor.goto_bookmark_slot(5), Some(3));
+    assert_eq!(editor.bookmarks(), vec![3], "one line per slot");
+}
+
+#[gtk::test]
+fn a_line_moved_to_another_slot_leaves_only_one() {
+    let editor = editor_of("a\nb\nc\n");
+    editor.toggle_bookmark_slot(2, 1);
+    editor.toggle_bookmark_slot(2, 4);
+    assert_eq!(editor.bookmarks(), vec![2], "the line carries one slot");
+    assert_eq!(editor.goto_bookmark_slot(1), None, "the old slot is free");
+    assert_eq!(editor.goto_bookmark_slot(4), Some(2));
+}
+
+#[gtk::test]
+fn the_eleventh_bookmark_is_refused() {
+    let editor = editor_of("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\n");
+    for (slot, line) in (0..=9).zip(1..=10) {
+        editor.toggle_bookmark_slot(line, slot);
+    }
+    let message = editor.toggle_bookmark(11);
+    assert!(
+        message.contains("All 10"),
+        "the eleventh says so: {message}"
+    );
+    assert_eq!(editor.bookmarks().len(), 10);
+}
+
 /// The find bar's incremental mode: typing the needle must move the caret to
 /// the first match without pressing a button, and an empty entry must clear
 /// the state so the next search starts fresh.

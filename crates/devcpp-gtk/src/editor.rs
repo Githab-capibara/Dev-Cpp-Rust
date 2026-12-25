@@ -111,9 +111,9 @@ pub struct Editor {
     backup_count: Cell<u8>,
     /// Fired after every caret move with `(line, column)`, 1-based.
     cursor_hooks: CursorHooks,
-    /// Bookmarked lines, sorted; each has a gutter mark in the category
-    /// `BOOKMARK_CATEGORY`.
-    bookmarks: RefCell<Vec<u32>>,
+    /// Bookmark `(slot, line)` pairs in line order; each line also carries a
+    /// gutter mark in the category `BOOKMARK_CATEGORY`, named by its slot.
+    slots: RefCell<Vec<(u8, u32)>>,
 }
 
 impl Editor {
@@ -247,7 +247,7 @@ impl Editor {
             backup_enabled: Cell::new(false),
             backup_count: Cell::new(1),
             cursor_hooks: RefCell::new(Vec::new()),
-            bookmarks: RefCell::new(Vec::new()),
+            slots: RefCell::new(Vec::new()),
         });
         editor.install_bookmark_gutter();
         editor.load();
@@ -395,61 +395,137 @@ impl Editor {
             .filter(|mark| mark.category() == glib::GString::from(BOOKMARK_CATEGORY).as_str())
     }
 
-    /// Creates the gutter mark of a bookmark on `line`.
-    fn create_bookmark_mark(&self, line: u32) -> Option<sourceview::Mark> {
+    /// Creates the gutter mark of a bookmark on `line`, named by its slot.
+    ///
+    /// The slot number rides in the mark name so the gutter renderer can
+    /// paint the digit without a second copy of the truth in the editor.
+    fn create_bookmark_mark(&self, line: u32, slot: u8) -> Option<sourceview::Mark> {
         let iter = self.buffer.iter_at_line(line.saturating_sub(1) as i32)?;
         Some(
             self.buffer
-                .create_source_mark(None, BOOKMARK_CATEGORY, &iter),
+                .create_source_mark(Some(&slot.to_string()), BOOKMARK_CATEGORY, &iter),
         )
     }
 
-    /// Registers a visible mark on the left gutter, once per editor.
+    /// Registers the numbered bookmark column, once per editor.
     ///
-    /// Dev-C++ paints a marker next to bookmarked lines; a gutter category
-    /// with no attributes draws nothing, so the icon is what makes it real.
-    /// SourceView ships `gtk-goto`-family icons, and GTK's Adwaita theme
-    /// includes the `filled-circle` variant we need.
+    /// Dev-C++ paints the bookmark digit in the leftmost gutter column,
+    /// left of the line numbers; the renderer reads the slot from the mark
+    /// of each line, so nothing extra is kept here.
     fn install_bookmark_gutter(&self) {
-        let attributes = sourceview::MarkAttributes::new();
-        attributes.set_icon_name("bookmark-new-symbolic");
-        self.view
-            .set_mark_attributes(BOOKMARK_CATEGORY, &attributes, 0);
+        let renderer = crate::bookmark_gutter::BookmarkGutterRenderer::new();
+        let gutter = sourceview::prelude::ViewExt::gutter(&self.view, gtk::TextWindowType::Left);
+        // The gutter sorts renderers left to right by position and files the
+        // line numbers at -30 (GTK_SOURCE_VIEW_GUTTER_POSITION_LINES); one
+        // step further left keeps the bookmark column leftmost, as Dev-C++
+        // paints it.
+        gutter.insert(&renderer, -40);
     }
 
-    /// Toggles a bookmark on `line` and reports what happened.
+    /// The `(slot, line)` pairs of this file's bookmarks, in line order.
+    ///
+    /// The gutter paints the digit from the mark itself; this list is what
+    /// the goto and the free-slot search answer from, mirroring the mark
+    /// whenever one is created or removed.
+    fn slot_pairs(&self) -> Vec<(u8, u32)> {
+        self.slots.borrow().clone()
+    }
+
+    /// The line of a bookmark slot, when the slot holds one.
+    fn bookmark_line(&self, slot: u8) -> Option<u32> {
+        self.slot_pairs()
+            .into_iter()
+            .find(|(s, _)| *s == slot)
+            .map(|(_, line)| line)
+    }
+
+    /// Toggles a bookmark on `line` in the first free slot and reports what
+    /// happened.
     ///
     /// Returns the message the status bar shows; the gutter updates itself
     /// because the mark lives in the buffer, so an undo or a reload either
     /// keeps or removes it with the text.
     pub fn toggle_bookmark(&self, line: u32) -> String {
-        let existing = self.bookmark_mark(line);
-        match existing {
+        match self.bookmark_mark(line) {
             Some(mark) => {
+                let slot = mark.name().and_then(|n| n.as_str().parse::<u8>().ok());
                 self.buffer.delete_mark(&mark);
-                self.bookmarks.borrow_mut().retain(|l| *l != line);
-                format!("Removed bookmark on line {line}")
+                self.slots.borrow_mut().retain(|(_, l)| *l != line);
+                match slot {
+                    Some(slot) => format!("Removed bookmark {slot} on line {line}"),
+                    None => format!("Removed bookmark on line {line}"),
+                }
             }
             None => {
-                // A line beyond the end of the buffer has no mark to create;
-                // a listener without a gutter mark could never jump there.
-                if self.create_bookmark_mark(line).is_some() {
-                    let mut bookmarks = self.bookmarks.borrow_mut();
-                    bookmarks.push(line);
-                    bookmarks.sort_unstable();
-                    drop(bookmarks);
-                    format!("Set bookmark on line {line}")
-                } else {
-                    format!("Line {line} is past the end of the file")
+                let used: Vec<u8> = self.slot_pairs().into_iter().map(|(s, _)| s).collect();
+                match (0..=9).find(|slot| !used.contains(slot)) {
+                    Some(slot) => {
+                        if self.create_bookmark_mark(line, slot).is_some() {
+                            let mut slots = self.slots.borrow_mut();
+                            slots.push((slot, line));
+                            slots.sort_unstable_by_key(|(_, line)| *line);
+                            drop(slots);
+                            format!("Set bookmark {slot} on line {line}")
+                        } else {
+                            format!("Line {line} is past the end of the file")
+                        }
+                    }
+                    None => "All 10 bookmark slots are in use".to_string(),
                 }
             }
         }
     }
 
+    /// Toggles the numbered bookmark slot on `line`, Dev-C++ style.
+    ///
+    /// The slot holds one line: toggling it on the current line takes the
+    /// slot from whoever holds it, and toggling it on a line that already
+    /// carries the slot removes it.
+    pub fn toggle_bookmark_slot(&self, line: u32, slot: u8) -> String {
+        let existing = self.bookmark_mark(line);
+        if let Some(mark) = &existing {
+            if mark.name().and_then(|n| n.as_str().parse::<u8>().ok()) == Some(slot) {
+                self.buffer.delete_mark(mark);
+                self.slots.borrow_mut().retain(|(_, l)| *l != line);
+                return format!("Removed bookmark {slot} on line {line}");
+            }
+        }
+        // A line carries at most one slot, and a slot at most one line.
+        if existing.is_some() {
+            self.slots.borrow_mut().retain(|(_, l)| *l != line);
+        }
+        if let Some(occupant) = self.bookmark_line(slot) {
+            if occupant != line {
+                self.slots.borrow_mut().retain(|(_, l)| *l != occupant);
+                if let Some(mark) = self.bookmark_mark(occupant) {
+                    self.buffer.delete_mark(&mark);
+                }
+            }
+        }
+        if self.create_bookmark_mark(line, slot).is_some() {
+            let mut slots = self.slots.borrow_mut();
+            slots.push((slot, line));
+            slots.sort_unstable_by_key(|(_, line)| *line);
+            drop(slots);
+            format!("Set bookmark {slot} on line {line}")
+        } else {
+            format!("Line {line} is past the end of the file")
+        }
+    }
+
+    /// Jumps to the line of a numbered slot, when the slot holds one.
+    #[must_use]
+    pub fn goto_bookmark_slot(&self, slot: u8) -> Option<u32> {
+        self.bookmark_line(slot)
+    }
+
     /// Bookmarks of this file, in line order.
     #[must_use]
     pub fn bookmarks(&self) -> Vec<u32> {
-        self.bookmarks.borrow().clone()
+        self.slot_pairs()
+            .into_iter()
+            .map(|(_, line)| line)
+            .collect()
     }
 
     /// The next bookmark at or after the caret, `None` when there is none.
@@ -460,12 +536,10 @@ impl Editor {
     #[must_use]
     pub fn next_bookmark(&self) -> Option<u32> {
         let here = self.cursor_line();
-        self.bookmarks
-            .borrow()
-            .iter()
-            .copied()
+        self.bookmarks()
+            .into_iter()
             .find(|line| *line > here)
-            .or_else(|| self.bookmarks.borrow().iter().copied().next())
+            .or_else(|| self.bookmarks().into_iter().next())
     }
 
     /// Moves the cursor to `line` (1-based) and scrolls there.
