@@ -101,3 +101,11 @@ cargo test --workspace                          # 111 тестов (включа
 исходниками Dev-C++ (`reference/*.pas` — Delphi/Pascal). Они **не** входят в
 репозиторий, так как являются GPL-кодом upstream-проекта; см.
 [docs/adr/07-reference-sources.md](docs/adr/07-reference-sources.md).
+
+## Известные отклонения
+
+Сворачивание блоков кода (fold-стрелки, Collapse All/Uncollapse All) не
+воспроизведено: ни GtkSourceView 5.22, ни GTK4 не имеют API фолдинга и
+скрытия строк у `GtkTextView`, а свой фолдинг возможен лишь удалением и
+возвратом текста, что ломает флаг изменённого файла и undo. Обоснование —
+[docs/adr/24](docs/adr/24-folding-platform-deviation.md).
