@@ -38,6 +38,15 @@
   кодировка/EOL, строки). Строки popover-меню компактизированы CSS-ом
   (~21 px, паритет с VCL и вписывание в вид). Dev-хук
   `DEVCP_CONTEXT_MENU=1|panel`. ADR-27.
+- **UnitPopup дерева и диалоги New Function/Variable.** Правый клик по
+  дереву проекта: для юнита «Open» / «Remove from Project» /
+  «File Properties…», для папки — «Add File to Project…»; колбэки живут в
+  action-группе `unit` (у `gio::MenuItem` колбэков нет). Свойства файла
+  разложены на ФС-строки, декод кодировки/EOL с диска и виджет диалога;
+  удаление юнита вынесено в `remove_project_unit`. File → New получил
+  «Function…» и «Variable…»: диалог имени/типа вставляет стаб в курсор
+  (Enter в полях подтверждает). Dev-хуки `DEVCP_CONTEXT_MENU=tree` и
+  `=tree-act=remove|props`. ADR-28.
 - **Мастер New Project: список шаблонов и переключатель языка.** Список
   `ListBox` с именами и описаниями шаблонов, радио C++/C project с
   синхронизацией с шаблоном, чекбокс «Make default language» (пишет

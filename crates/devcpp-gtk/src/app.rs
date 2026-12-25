@@ -405,6 +405,7 @@ fn build_ui(app: &gtk::Application) {
     install_menu(&ui, &state);
     install_mouse_gestures(&ui, &state);
     install_project_tree(&ui, &state);
+    install_project_popup(&ui, &state);
 
     panels::set_status(&ui.statusbar, "Ready");
     // Dev-C++ 6.3 opens on its WELCOME page; the first editor tab appears
@@ -461,7 +462,9 @@ fn build_ui(app: &gtk::Application) {
 
     // Dev hook (companion to `DEVCP_OPEN_ACTION`): `DEVCP_CONTEXT_MENU=1`
     // shows the editor context menu over the first tab, `=panel` the output
-    // panel's MessagePopup, so both popups can be verified by screenshot
+    // panel's MessagePopup, `=tree` the project tree's UnitPopup over its
+    // first file row and `=tree-act=remove|props` fires that menu's action
+    // programmatically, so every popup can be verified by screenshot
     // without a pointer.
     if let Ok(kind) = std::env::var("DEVCP_CONTEXT_MENU") {
         let ui_menu = Rc::clone(&ui);
@@ -469,6 +472,28 @@ fn build_ui(app: &gtk::Application) {
         glib::timeout_add_local_once(std::time::Duration::from_millis(500), move || {
             if kind == "panel" {
                 show_message_popup(&ui_menu.output_panel, 300.0, 40.0);
+            } else if kind == "tree" {
+                if let Some(path) = first_file_row(&ui_menu.project_panel.store) {
+                    project_popup(&ui_menu, &state_menu, &path, 60.0, 40.0);
+                }
+            } else if let Some(act) = kind.strip_prefix("tree-act") {
+                // Show the UnitPopup, then fire its action programmatically:
+                // verifies the action-group wiring without a pointer.
+                if let Some(path) = first_file_row(&ui_menu.project_panel.store) {
+                    project_popup(&ui_menu, &state_menu, &path, 60.0, 40.0);
+                    let name = if act.contains("props") {
+                        "unit.props"
+                    } else {
+                        "unit.remove"
+                    };
+                    let ui_act = Rc::clone(&ui_menu);
+                    glib::timeout_add_local_once(
+                        std::time::Duration::from_millis(300),
+                        move || {
+                            let _ = ui_act.project_panel.view.activate_action(name, None);
+                        },
+                    );
+                }
             } else if let Some(editor) = current_editor(&ui_menu, &state_menu) {
                 show_context_menu(
                     &ui_menu,
@@ -727,6 +752,19 @@ fn install_actions(app: &gtk::Application, ui: &Rc<Ui>, state: &Rc<RefCell<AppSt
     add(
         "new-class",
         Box::new(move || create_class_pair(&ui_class, &state_class)),
+    );
+    // File → New → Function/Variable: stubs inserted at the caret.
+    let ui_func = ui.clone();
+    let state_func = state.clone();
+    add(
+        "new-function",
+        Box::new(move || new_function_dialog(&ui_func, &state_func)),
+    );
+    let ui_var = ui.clone();
+    let state_var = state.clone();
+    add(
+        "new-var",
+        Box::new(move || new_variable_dialog(&ui_var, &state_var)),
     );
 
     // File → Import/Export.
@@ -1675,6 +1713,8 @@ fn install_menu(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     }
     new_menu.append_submenu(Some("_Template"), &template_menu);
     new_menu.append(Some("_Class…"), Some("win.new-class"));
+    new_menu.append(Some("_Function…"), Some("win.new-function"));
+    new_menu.append(Some("_Variable…"), Some("win.new-var"));
     file_menu.append_submenu(Some("_New"), &new_menu);
     file_menu.append_item(&gio::MenuItem::new(None, Some("separator")));
     file_menu.append(Some("_Open…"), Some("win.open"));
@@ -2168,6 +2208,110 @@ fn install_project_tree(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
                 editor.goto_line(line);
             }
         });
+}
+
+/// Right-click on the project tree: Dev-C++'s `UnitPopup` — open, remove or
+/// inspect a unit; folders and the project root offer "Add File to Project…".
+fn install_project_popup(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
+    let controller = gtk::GestureClick::new();
+    controller.set_button(gdk::BUTTON_SECONDARY);
+    let ui_popup = Rc::clone(ui);
+    let state_popup = Rc::clone(state);
+    controller.connect_pressed(move |gesture, _, x, y| {
+        let hit = ui_popup.project_panel.view.path_at_pos(x as i32, y as i32);
+        if let Some((Some(path), _, _, _)) = hit {
+            project_popup(&ui_popup, &state_popup, &path, x, y);
+        }
+        gesture.set_state(gtk::EventSequenceState::Claimed);
+    });
+    ui.project_panel.view.add_controller(controller);
+}
+
+/// Resolves a tree row to a path and shows the `UnitPopup` menu for it.
+fn project_popup(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, path: &gtk::TreePath, x: f64, y: f64) {
+    let Some(name) = panels::row_path(&ui.project_panel.view, path) else {
+        return;
+    };
+    let base = state
+        .borrow()
+        .project
+        .as_ref()
+        .map_or_else(|| PathBuf::from("."), |p| p.directory());
+    let candidate = if name.is_absolute() {
+        name
+    } else {
+        base.join(name)
+    };
+    let menu = gio::Menu::new();
+    // `gio::MenuItem` carries no callback, so the per-row closures live in a
+    // throwaway action group on the tree view, named like the `win.*` menus.
+    let group = gio::SimpleActionGroup::new();
+    if candidate.is_file() {
+        let ui_open = Rc::clone(ui);
+        let state_open = Rc::clone(state);
+        let open_path = candidate.clone();
+        let open = gio::SimpleAction::new("open", None);
+        open.connect_activate(move |_, _| {
+            open_file(&ui_open, &state_open, &open_path);
+        });
+        group.add_action(&open);
+        menu.append(Some("_Open"), Some("unit.open"));
+        let ui_remove = Rc::clone(ui);
+        let state_remove = Rc::clone(state);
+        let remove_path = candidate.clone();
+        let remove = gio::SimpleAction::new("remove", None);
+        remove.connect_activate(move |_, _| {
+            remove_project_unit(&ui_remove, &state_remove, &remove_path);
+        });
+        group.add_action(&remove);
+        menu.append(Some("_Remove from Project"), Some("unit.remove"));
+        let ui_props = Rc::clone(ui);
+        let props_path = candidate.clone();
+        let props = gio::SimpleAction::new("props", None);
+        props.connect_activate(move |_, _| {
+            show_file_properties_at(&ui_props, &props_path);
+        });
+        group.add_action(&props);
+        menu.append(Some("File _Properties…"), Some("unit.props"));
+    } else {
+        let ui_add = Rc::clone(ui);
+        let state_add = Rc::clone(state);
+        let add = gio::SimpleAction::new("add", None);
+        add.connect_activate(move |_, _| {
+            add_project_file(&ui_add, &state_add);
+        });
+        group.add_action(&add);
+        menu.append(Some("_Add File to Project…"), Some("unit.add"));
+    }
+    ui.project_panel
+        .view
+        .insert_action_group("unit", Some(&group));
+    let popover = gtk::PopoverMenu::from_model(Some(&menu));
+    popover.set_parent(&ui.project_panel.view);
+    popover.set_has_arrow(false);
+    popover.connect_closed(|popover| popover.unparent());
+    popover.set_pointing_to(Some(&gdk::Rectangle::new(
+        x.max(0.0) as i32,
+        y.max(0.0) as i32,
+        1,
+        1,
+    )));
+    popover.popup();
+    // A manually popped menu does not inherit focus; take it so arrow keys
+    // navigate the items (and the keyboard-only verification hook works).
+    popover.grab_focus();
+}
+
+/// Tree path of the first file row, for the `DEVCP_CONTEXT_MENU=tree` hook:
+/// descends to the deepest first child (project root → folder → unit).
+fn first_file_row(store: &gtk::TreeStore) -> Option<gtk::TreePath> {
+    let mut current = store.iter_nth_child(None, 0)?;
+    let mut path = store.path(&current);
+    while let Some(child) = store.iter_nth_child(Some(&current), 0) {
+        current = child;
+        path = store.path(&current);
+    }
+    Some(path)
 }
 
 fn install_mouse_gestures(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
@@ -3096,6 +3240,137 @@ fn class_source(name: &str) -> String {
 
 /// File → New → Class: writes a `Name.h`/`Name.cpp` pair into the project
 /// folder (or the active file's folder), registers both units and opens them.
+/// Shared chrome for the New Function/Variable dialogs: a name entry and a
+/// type entry with Cancel/Create; `create` receives the trimmed values and
+/// returns whether the dialog should close (invalid input keeps it open).
+fn stub_dialog(
+    ui: &Rc<Ui>,
+    title: &str,
+    name_label: &str,
+    name_placeholder: &str,
+    type_label: &str,
+    type_placeholder: &str,
+    create: impl Fn(&str, &str) -> bool + 'static,
+) {
+    let dialog = gtk::Window::builder()
+        .title(title)
+        .modal(true)
+        .transient_for(&ui.window)
+        .default_width(320)
+        .resizable(false)
+        .build();
+    panels::esc_close(&dialog);
+
+    let grid = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(6)
+        .margin_top(12)
+        .margin_bottom(12)
+        .margin_start(12)
+        .margin_end(12)
+        .build();
+    grid.append(&gtk::Label::new(Some(name_label)));
+    let name_entry = gtk::Entry::builder()
+        .activates_default(true)
+        .placeholder_text(name_placeholder)
+        .build();
+    grid.append(&name_entry);
+    grid.append(&gtk::Label::new(Some(type_label)));
+    let type_entry = gtk::Entry::builder()
+        .activates_default(true)
+        .placeholder_text(type_placeholder)
+        .build();
+    grid.append(&type_entry);
+
+    let content = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .build();
+    let header = gtk::HeaderBar::builder().build();
+    let cancel = gtk::Button::with_label("Cancel");
+    let create_button = gtk::Button::with_label("Create");
+    create_button.add_css_class("suggested-action");
+    header.pack_start(&cancel);
+    header.pack_end(&create_button);
+    dialog.set_titlebar(Some(&header));
+    content.append(&grid);
+    dialog.set_child(Some(&content));
+
+    let dialog_cancel = dialog.clone();
+    cancel.connect_clicked(move |_| dialog_cancel.close());
+    let name_create = name_entry.clone();
+    let type_create = type_entry.clone();
+    let dialog_create = dialog.clone();
+    let do_create = Rc::new(move || {
+        if create(name_create.text().trim(), type_create.text().trim()) {
+            dialog_create.close();
+        }
+    });
+    create_button.connect_clicked({
+        let do_create = Rc::clone(&do_create);
+        move |_| do_create()
+    });
+    // Enter in either entry confirms, like the original dialogs.
+    name_entry.connect_activate({
+        let do_create = Rc::clone(&do_create);
+        move |_| do_create()
+    });
+    type_entry.connect_activate({
+        let do_create = Rc::clone(&do_create);
+        move |_| do_create()
+    });
+    dialog.present();
+}
+
+/// File → New → Function: asks for the name and return type and inserts the
+/// stub at the caret of the active editor, like Dev-C++'s dialog.
+fn new_function_dialog(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
+    let Some(editor) = current_editor(ui, state) else {
+        show_info(&ui.window, "No file", "Open a file first.");
+        return;
+    };
+    stub_dialog(
+        ui,
+        "New function",
+        "Function name",
+        "myFunction",
+        "Return type",
+        "int",
+        move |name, ftype| {
+            if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                return false;
+            }
+            let ftype = if ftype.is_empty() { "void" } else { ftype };
+            editor.insert_at_cursor(&format!("{ftype} {name}(void)\n{{\n}}\n"));
+            true
+        },
+    );
+}
+
+/// File → New → Variable: asks for the name and type and inserts the
+/// declaration at the caret of the active editor.
+fn new_variable_dialog(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
+    let Some(editor) = current_editor(ui, state) else {
+        show_info(&ui.window, "No file", "Open a file first.");
+        return;
+    };
+    stub_dialog(
+        ui,
+        "New variable",
+        "Variable name",
+        "count",
+        "Type",
+        "int",
+        move |name, ftype| {
+            if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                return false;
+            }
+            let ftype = if ftype.is_empty() { "int" } else { ftype };
+            editor.insert_at_cursor(&format!("{ftype} {name};\n"));
+            true
+        },
+    );
+}
+
 fn create_class_pair(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     let dialog = gtk::Window::builder()
         .title("New class")
@@ -4791,11 +5066,34 @@ fn show_file_properties(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
         return;
     };
     let path = editor.path.borrow().clone();
+    let mut rows = properties_rows(&path);
+    // The live buffer owns the encoding/EOL record; a closed file does not.
+    let encoding = if *editor.doc_utf8.borrow() {
+        "UTF-8"
+    } else {
+        "ANSI"
+    };
+    rows.push(("Encoding".to_string(), encoding.to_string()));
+    rows.push(("Line endings".to_string(), editor.doc_eol.borrow().clone()));
+    rows.push(("Lines".to_string(), editor.buffer.line_count().to_string()));
+    show_properties_dialog(ui, &rows);
+}
+
+/// "File Properties" for a path that is not open in an editor (project-tree
+/// `UnitPopup`): the same rows, decoded from the file on disk.
+fn show_file_properties_at(ui: &Rc<Ui>, path: &Path) {
+    let mut rows = properties_rows(path);
+    rows.extend(disk_doc_rows(path));
+    show_properties_dialog(ui, &rows);
+}
+
+/// File-system rows shared by both properties dialogs.
+fn properties_rows(path: &Path) -> Vec<(String, String)> {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "untitled".to_string());
-    let meta = std::fs::metadata(&path).ok();
+    let meta = std::fs::metadata(path).ok();
     let size = meta.as_ref().map_or(0, |m| m.len());
     let modified = meta
         .as_ref()
@@ -4815,13 +5113,38 @@ fn show_file_properties(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
                 )
         })
         .unwrap_or_else(|| "unknown".to_string());
-    let encoding = if *editor.doc_utf8.borrow() {
+    vec![
+        ("File name".to_string(), name),
+        ("Full path".to_string(), path.to_string_lossy().to_string()),
+        ("Size".to_string(), format!("{size} bytes")),
+        ("Modified".to_string(), modified),
+    ]
+}
+
+/// Encoding/EOL/line-count rows decoded from the file on disk, for files
+/// without an open editor.
+fn disk_doc_rows(path: &Path) -> Vec<(String, String)> {
+    let bytes = std::fs::read(path).unwrap_or_default();
+    let encoding = if std::str::from_utf8(&bytes).is_ok() {
         "UTF-8"
     } else {
         "ANSI"
     };
-    let eol = editor.doc_eol.borrow().clone();
+    let eol = if bytes.windows(2).any(|w| w == b"\r\n") {
+        "CRLF"
+    } else {
+        "LF"
+    };
+    let lines = String::from_utf8_lossy(&bytes).lines().count();
+    vec![
+        ("Encoding".to_string(), encoding.to_string()),
+        ("Line endings".to_string(), eol.to_string()),
+        ("Lines".to_string(), lines.to_string()),
+    ]
+}
 
+/// The modal properties window: key/value rows plus a Close button.
+fn show_properties_dialog(ui: &Rc<Ui>, rows: &[(String, String)]) {
     let dialog = gtk::Window::builder()
         .title("File Properties")
         .transient_for(&ui.window)
@@ -4838,15 +5161,7 @@ fn show_file_properties(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
         .margin_end(16)
         .build();
     dialog.set_child(Some(&root));
-    for (key, value) in [
-        ("File name:", name.as_str()),
-        ("Full path:", &path.to_string_lossy()),
-        ("Size:", &format!("{size} bytes")),
-        ("Modified:", modified.as_str()),
-        ("Encoding:", encoding),
-        ("Line endings:", eol.as_str()),
-        ("Lines:", &editor.buffer.line_count().to_string()),
-    ] {
+    for (key, value) in rows {
         let row = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
             .spacing(10)
@@ -4971,6 +5286,7 @@ pub fn add_project_file(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
 }
 
 /// Removes the current file from the project (Project → Remove File).
+/// The `remove-file` action: the unit to drop is the one in the active tab.
 pub fn remove_project_file(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     let path = current_editor(ui, state).map(|e| e.path.borrow().clone());
     let Some(path) = path else {
@@ -4981,21 +5297,29 @@ pub fn remove_project_file(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
         );
         return;
     };
+    remove_project_unit(ui, state, &path);
+}
+
+/// Removes `path` from the project units, refreshes the tree and saves the
+/// `.dev` file; `false` when the unit was not part of the project. Shared by
+/// the action and the project tree's `UnitPopup`.
+fn remove_project_unit(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, path: &Path) -> bool {
     let mut app_state = state.borrow_mut();
     let Some(project) = app_state.project.as_mut() else {
-        return;
+        return false;
     };
-    let stored = relative_to(&path, &project.file_name);
+    let stored = relative_to(path, &project.file_name);
     let before = project.units.len();
     project.units.retain(|u| u.file_name != stored);
     if project.units.len() == before {
-        return;
+        return false;
     }
     let project = app_state.project.clone().expect("project exists");
     ui.project_panel.set_project(&project);
     if let Err(e) = project.save() {
         show_error(&ui.window, "Cannot save project", &e.to_string());
     }
+    true
 }
 
 /// Stores `path` relative to the project directory when possible.
