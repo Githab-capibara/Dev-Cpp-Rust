@@ -440,6 +440,18 @@ fn build_ui(app: &gtk::Application) {
             });
         }
     }
+
+    // Dev-C++ shows TipOfTheDayFrm on start while its checkbox is on; the dev
+    // action hook takes precedence so verification dialogs stay unstacked.
+    if std::env::var("DEVCP_OPEN_ACTION").map_or(true, |a| a.is_empty())
+        && state.borrow().config.tips_at_startup
+    {
+        let ui_tips = Rc::clone(&ui);
+        let state_tips = Rc::clone(&state);
+        glib::timeout_add_local_once(std::time::Duration::from_millis(600), move || {
+            show_tip_of_the_day(&ui_tips.window, &state_tips);
+        });
+    }
 }
 
 /// Window-level keys: Escape closes an open find/replace bar first.
@@ -979,9 +991,10 @@ fn install_actions(app: &gtk::Application, ui: &Rc<Ui>, state: &Rc<RefCell<AppSt
     add("help", Box::new(move || show_help_dialog(&ui_help.window)));
 
     let ui_tips = ui.clone();
+    let state_tips = state.clone();
     add(
         "tips",
-        Box::new(move || show_tip_of_the_day(&ui_tips.window)),
+        Box::new(move || show_tip_of_the_day(&ui_tips.window, &state_tips)),
     );
 
     let ui_format_options = ui.clone();
@@ -1169,6 +1182,8 @@ fn install_actions(app: &gtk::Application, ui: &Rc<Ui>, state: &Rc<RefCell<AppSt
                 }
                 if let Err(e) = editor.save() {
                     panels::show_error(&ui_save_all.window, "Cannot save", &e.to_string());
+                } else {
+                    refresh_tab_label(&ui_save_all, &editor);
                 }
             }
             panels::set_status(&ui_save_all.statusbar, "All files saved");
@@ -2190,14 +2205,12 @@ fn open_file(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, path: &Path) {
         state.borrow().editors[index].view.grab_focus();
         return;
     }
-    let title = path
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "untitled".to_string());
+    let title = tab_title(&editor);
     let page = ui
         .notebook
         .append_page(&editor.widget, Some(&gtk::Label::new(Some(&title))));
     ui.notebook.set_current_page(Some(page));
+    watch_tab_modification(ui, &editor);
     state.borrow_mut().editors.push(editor);
     if let Some(editor) = current_editor(ui, state) {
         editor.view.grab_focus();
@@ -2215,10 +2228,12 @@ fn open_new_editor(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
         let cfg = state.borrow().config.editor.clone();
         editor.apply_editor_config(&cfg);
     }
-    let page = ui
-        .notebook
-        .append_page(&editor.widget, Some(&gtk::Label::new(Some("untitled"))));
+    let page = ui.notebook.append_page(
+        &editor.widget,
+        Some(&gtk::Label::new(Some(&tab_title(&editor)))),
+    );
     ui.notebook.set_current_page(Some(page));
+    watch_tab_modification(ui, &editor);
     state.borrow_mut().editors.push(editor);
     editor_focus(ui, state);
 }
@@ -3454,6 +3469,7 @@ fn action_save_now(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
             if let Err(e) = editor.save() {
                 panels::show_error(&ui.window, "Cannot save", &e.to_string());
             } else {
+                refresh_tab_label(ui, &editor);
                 panels::set_status(&ui.statusbar, "File saved");
             }
             // The IDE's settings and tools live in the same config file the
@@ -3503,14 +3519,7 @@ fn action_save_as_now(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
                 if let Some(editor) = editor {
                     match editor.save_to(&path) {
                         Ok(()) => {
-                            let title = path
-                                .file_name()
-                                .map(|n| n.to_string_lossy().to_string())
-                                .unwrap_or_else(|| "untitled".to_string());
-                            ui.notebook.set_tab_label(
-                                &editor.widget,
-                                Some(&gtk::Label::new(Some(&title))),
-                            );
+                            refresh_tab_label(&ui, &editor);
                             editor.apply_language();
                             panels::set_status(&ui.statusbar, "File saved");
                         }
@@ -3770,8 +3779,10 @@ fn show_help_dialog(parent: &gtk::ApplicationWindow) {
     });
 }
 
-/// Shows a rotating tip, like Dev-C++'s Tip of the Day.
-fn show_tip_of_the_day(parent: &gtk::ApplicationWindow) {
+/// Shows a rotating tip, like Dev-C++'s TipOfTheDayFrm: the tip follows the
+/// calendar day, and the dialog's checkbox controls the start-up appearance
+/// (`Config::tips_at_startup`).
+fn show_tip_of_the_day(parent: &gtk::ApplicationWindow, state: &Rc<RefCell<AppState>>) {
     const TIPS: &[&str] = &[
         "Press F9 to compile, F10 to run and F11 to compile and run.",
         "Press Ctrl+F11 to toggle full screen.",
@@ -3780,24 +3791,64 @@ fn show_tip_of_the_day(parent: &gtk::ApplicationWindow) {
         "Bookmarks and breakpoints are shown in the editor gutter.",
         "Find in Files searches the whole project, not just the current file.",
     ];
+    let day = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() / 86_400);
     let tip = TIPS
-        .get(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs() as usize)
-                % TIPS.len(),
-        )
+        .get(usize::try_from(day).unwrap_or(0) % TIPS.len())
         .copied()
         .unwrap_or_default();
-    let dialog = gtk::MessageDialog::builder()
+    let dialog = gtk::Window::builder()
+        .title("Tip of the Day")
         .transient_for(parent)
         .modal(true)
-        .title("Tip of the Day")
-        .text("Tip of the Day")
-        .secondary_text(tip)
+        .default_width(460)
+        .default_height(180)
         .build();
     panels::esc_close(&dialog);
-    dialog.add_button("Close", gtk::ResponseType::Close);
+    let root = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(12)
+        .margin_top(16)
+        .margin_bottom(12)
+        .margin_start(16)
+        .margin_end(16)
+        .build();
+    root.append(
+        &gtk::Label::builder()
+            .label("Tip of the Day")
+            .xalign(0.0)
+            .css_classes(["heading"])
+            .build(),
+    );
+    root.append(
+        &gtk::Label::builder()
+            .label(tip)
+            .wrap(true)
+            .xalign(0.0)
+            .build(),
+    );
+    let check = gtk::CheckButton::with_label("Show tips at startup");
+    check.set_active(state.borrow().config.tips_at_startup);
+    root.append(&check);
+    let buttons = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .halign(gtk::Align::End)
+        .build();
+    let close = gtk::Button::with_label("Close");
+    let dialog_close = dialog.clone();
+    close.connect_clicked(move |_| dialog_close.close());
+    buttons.append(&close);
+    root.append(&buttons);
+    dialog.set_child(Some(&root));
+
+    let state = Rc::clone(state);
+    let check = check.clone();
+    dialog.connect_close_request(move |_| {
+        state.borrow_mut().config.tips_at_startup = check.is_active();
+        let _ = state.borrow().config.save();
+        glib::Propagation::Proceed
+    });
     dialog.present();
 }
 
@@ -3879,6 +3930,43 @@ fn switch_editor_tab(ui: &Rc<Ui>, forward: bool) {
         (current - 1).rem_euclid(pages as i32)
     };
     ui.notebook.set_current_page(Some(next as u32));
+}
+
+/// The notebook tab title of an editor: its file name, prefixed with the
+/// modified-file marker when the buffer differs from the saved text, like
+/// Dev-C++'s tab strip.
+fn tab_title(editor: &Editor) -> String {
+    let path = editor.path.borrow();
+    let title = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "untitled".to_string());
+    if *editor.modified.borrow() {
+        format!("● {title}")
+    } else {
+        title
+    }
+}
+
+/// Refreshes the tab label of one editor after its modified flag changes.
+fn refresh_tab_label(ui: &Rc<Ui>, editor: &Rc<Editor>) {
+    if ui.notebook.page_num(&editor.widget).is_none() {
+        return;
+    }
+    let title = tab_title(editor);
+    ui.notebook
+        .set_tab_label(&editor.widget, Some(&gtk::Label::new(Some(&title))));
+}
+
+/// Keeps one editor's tab title in sync with its modified flag. The editor's
+/// own change handler (connected first, inside `Editor::new`) refreshes the
+/// flag, so the label sees the up-to-date value here.
+fn watch_tab_modification(ui: &Rc<Ui>, editor: &Rc<Editor>) {
+    let ui = Rc::clone(ui);
+    let watched = Rc::clone(editor);
+    editor
+        .buffer
+        .connect_changed(move |_| refresh_tab_label(&ui, &watched));
 }
 
 /// Lists the open editor tabs, like Dev-C++'s Window List dialog.

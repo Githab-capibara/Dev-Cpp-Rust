@@ -31,3 +31,4 @@
 | [22. П1-батч E: мастер New Project — список шаблонов и переключатель языка](22-p1-new-project-wizard.md) | Список шаблонов с описаниями, радио C/C++ с синком, «Make default language» пишет `use_gpp`+`linker_cmd` | Accepted |
 | [23. П1-батч F: нумерованные закладки 0–9 — слот в имени метки, цифра в gutter](23-p1-batch-f-numbered-bookmarks.md) | Слот-номер в имени буферной метки, stateless-рендерер цифры в левой колонке (-40), подменю Toggle/Goto 0–9 | Accepted |
 | [24. Фолдинг блоков кода — платформенное отклонение: API фолдинга нет ни в GTK4, ни в GtkSourceView](24-folding-platform-deviation.md) | Премиса отчёта опровергнута (gtksourceview 5.22 / gtk4 без fold API); свой фолдинг ломал бы документ, отклонение зафиксировано | Accepted |
+| [25. Маркер изменённой вкладки и Tip of the Day при старте](25-tab-modified-marker-and-tips.md) | «● » в заголовке вкладки по `buffer.changed`; совет дня по календарным дням с чекбоксом `tips_at_startup` | Accepted |

@@ -195,6 +195,8 @@ pub struct Config {
     pub show_toolbar: bool,
     /// Restore the window geometry on start.
     pub remember_window_size: bool,
+    /// Show Tip of the Day on start (TipOfTheDayFrm's checkbox).
+    pub tips_at_startup: bool,
 }
 
 impl Default for Config {
@@ -208,6 +210,7 @@ impl Default for Config {
             language: String::new(),
             show_toolbar: true,
             remember_window_size: true,
+            tips_at_startup: true,
         }
     }
 }
