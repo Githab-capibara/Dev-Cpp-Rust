@@ -261,6 +261,10 @@ fn build_ui(app: &gtk::Application) {
         Some(&gtk::Label::new(Some("Console"))),
     );
     bottom_notebook.set_size_request(-1, 169);
+    // MessagePopup parity: right-click on any output panel copies or clears it.
+    install_message_popup(&output_panel);
+    install_message_popup(&compile_log_panel);
+    install_message_popup(&console_panel);
 
     let main_paned = gtk::Paned::builder()
         .orientation(gtk::Orientation::Vertical)
@@ -445,12 +449,35 @@ fn build_ui(app: &gtk::Application) {
     // Dev-C++ shows TipOfTheDayFrm on start while its checkbox is on; the dev
     // action hook takes precedence so verification dialogs stay unstacked.
     if std::env::var("DEVCP_OPEN_ACTION").map_or(true, |a| a.is_empty())
+        && std::env::var("DEVCP_CONTEXT_MENU").is_err()
         && state.borrow().config.tips_at_startup
     {
         let ui_tips = Rc::clone(&ui);
         let state_tips = Rc::clone(&state);
         glib::timeout_add_local_once(std::time::Duration::from_millis(600), move || {
             show_tip_of_the_day(&ui_tips.window, &state_tips);
+        });
+    }
+
+    // Dev hook (companion to `DEVCP_OPEN_ACTION`): `DEVCP_CONTEXT_MENU=1`
+    // shows the editor context menu over the first tab, `=panel` the output
+    // panel's MessagePopup, so both popups can be verified by screenshot
+    // without a pointer.
+    if let Ok(kind) = std::env::var("DEVCP_CONTEXT_MENU") {
+        let ui_menu = Rc::clone(&ui);
+        let state_menu = Rc::clone(&state);
+        glib::timeout_add_local_once(std::time::Duration::from_millis(500), move || {
+            if kind == "panel" {
+                show_message_popup(&ui_menu.output_panel, 300.0, 40.0);
+            } else if let Some(editor) = current_editor(&ui_menu, &state_menu) {
+                show_context_menu(
+                    &ui_menu,
+                    &state_menu,
+                    editor.view.upcast_ref::<gtk::TextView>(),
+                    360.0,
+                    240.0,
+                );
+            }
         });
     }
 }
@@ -1214,6 +1241,26 @@ fn install_actions(app: &gtk::Application, ui: &Rc<Ui>, state: &Rc<RefCell<AppSt
                 close_tab(&ui_close_all, &state_close_all, 0);
             }
         }),
+    );
+
+    // --- Context menu: Close All Except This, folder, properties -------------
+    let ui_cae = ui.clone();
+    let state_cae = state.clone();
+    add(
+        "close-all-except-this",
+        Box::new(move || close_all_except(&ui_cae, &state_cae)),
+    );
+    let ui_ocf = ui.clone();
+    let state_ocf = state.clone();
+    add(
+        "open-containing-folder",
+        Box::new(move || open_containing_folder(&ui_ocf, &state_ocf)),
+    );
+    let ui_fprop = ui.clone();
+    let state_fprop = state.clone();
+    add(
+        "file-properties",
+        Box::new(move || show_file_properties(&ui_fprop, &state_fprop)),
     );
 
     // --- Edit: delete selection, Dev-C++'s actDelete -----------------------
@@ -2141,14 +2188,9 @@ fn install_mouse_gestures(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
         }
     });
     ui.output_panel.view.add_controller(click);
-
-    let ui_click = Rc::clone(ui);
-    let controller = gtk::GestureClick::new();
-    controller.set_button(gdk::BUTTON_SECONDARY);
-    controller.connect_pressed(move |_, _, x, y| {
-        show_context_menu(&ui_click, x, y);
-    });
-    ui.window.add_controller(controller);
+    // The editor's context menu is not installed here: it lives on every
+    // editor view (`install_editor_context_menu`) so that right-clicks on the
+    // output panels reach the MessagePopup instead of stacking two menus.
 }
 
 fn current_editor(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) -> Option<Rc<Editor>> {
@@ -2202,12 +2244,35 @@ fn attach_cursor_field(editor: &Rc<Editor>, ui: &Rc<Ui>) {
     editor.on_cursor_moved(update);
 }
 
+/// Wires the editor view's right-click to the Dev-C++ `EditorPopup`.
+///
+/// Each tab gets its own gesture so the menu opens over the editor that was
+/// clicked, and output panels keep their own MessagePopup.
+fn install_editor_context_menu(editor: &Rc<Editor>, ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
+    let ui_click = Rc::clone(ui);
+    let state_click = Rc::clone(state);
+    let editor_gesture = Rc::clone(editor);
+    let controller = gtk::GestureClick::new();
+    controller.set_button(gdk::BUTTON_SECONDARY);
+    controller.connect_pressed(move |_, _, x, y| {
+        show_context_menu(
+            &ui_click,
+            &state_click,
+            editor_gesture.view.upcast_ref::<gtk::TextView>(),
+            x,
+            y,
+        );
+    });
+    editor.view.add_controller(controller);
+}
+
 /// Opens `path` in the editor, reusing an already open tab.
 fn open_file(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, path: &Path) {
     crate::welcome::dismiss(ui);
     let index = Rc::clone(&state.borrow().index);
     let cfg = state.borrow().config.editor.clone();
     let editor = Editor::new(path, index);
+    install_editor_context_menu(&editor, ui, state);
     // The `utf8` option decides how the file is decoded; a document already
     // loaded as UTF-8 is re-read when the option is off.
     if !cfg.utf8 {
@@ -2248,6 +2313,7 @@ fn open_new_editor(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     crate::welcome::dismiss(ui);
     let index = Rc::clone(&state.borrow().index);
     let editor = Editor::new(Path::new(""), index);
+    install_editor_context_menu(&editor, ui, state);
     attach_cursor_field(&editor, ui);
     {
         let cfg = state.borrow().config.editor.clone();
@@ -4560,27 +4626,81 @@ fn show_env_options_dialog(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
 }
 
 /// Shows the editor context menu at the last right-click position, like the
-/// Dev-C++ right-click menu.
-fn show_context_menu(ui: &Rc<Ui>, x: f64, y: f64) {
+/// Dev-C++ `EditorPopup`: editing, navigation, bookmarks, build, snippets and
+/// file operations in one popover. `parent` is the editor view the click
+/// landed on, so the coordinates are its local ones.
+fn show_context_menu(
+    ui: &Rc<Ui>,
+    state: &Rc<RefCell<AppState>>,
+    parent: &gtk::TextView,
+    x: f64,
+    y: f64,
+) {
     let menu = gio::Menu::new();
+    let separator = || gio::MenuItem::new(None, Some("separator"));
+    menu.append(Some("Undo"), Some("win.undo"));
+    menu.append(Some("Redo"), Some("win.redo"));
+    menu.append_item(&separator());
+    menu.append(Some("Cut"), Some("win.cut"));
+    menu.append(Some("Copy"), Some("win.copy"));
+    menu.append(Some("Paste"), Some("win.paste"));
+    menu.append(Some("Delete"), Some("win.delete-selection"));
+    menu.append(Some("Select All"), Some("win.select-all"));
+    menu.append_item(&separator());
+    menu.append(Some("Go to Line…"), Some("win.goto-line"));
+    menu.append(Some("Go to Function…"), Some("win.goto-function"));
+    menu.append(Some("Complete Code"), Some("win.complete"));
+    menu.append_item(&separator());
+    menu.append(Some("Toggle Bookmark"), Some("win.toggle-bookmark"));
+    let bookmarks = gio::Menu::new();
+    for slot in 0..=9 {
+        bookmarks.append(
+            Some(&slot.to_string()),
+            Some(&format!("win.goto-bookmark-slot::{slot}")),
+        );
+    }
+    menu.append_submenu(Some("Goto Bookmark"), &bookmarks);
+    menu.append(Some("Toggle Breakpoint"), Some("win.toggle-breakpoint"));
+    menu.append_item(&separator());
+    menu.append(Some("Add To-Do"), Some("win.add-todo"));
+    menu.append_item(&separator());
     menu.append(Some("Compile"), Some("win.build"));
     menu.append(Some("Compile and Run"), Some("win.compile-run"));
     menu.append(Some("Rebuild All"), Some("win.rebuild"));
     menu.append(Some("Clean"), Some("win.clean"));
     menu.append(Some("Syntax Check"), Some("win.check"));
-    menu.append_item(&gio::MenuItem::new(None, Some("separator")));
-    menu.append(Some("Toggle Breakpoint"), Some("win.toggle-breakpoint"));
-    menu.append_item(&gio::MenuItem::new(None, Some("separator")));
-    menu.append(Some("Complete Code"), Some("win.complete"));
+    menu.append_item(&separator());
+    append_snippet_menu(&menu, ui, state);
+    menu.append_item(&separator());
+    menu.append(Some("Close"), Some("win.close-tab"));
+    menu.append(
+        Some("Close All Except This"),
+        Some("win.close-all-except-this"),
+    );
+    menu.append(
+        Some("Open Containing Folder"),
+        Some("win.open-containing-folder"),
+    );
+    menu.append(Some("File Properties…"), Some("win.file-properties"));
 
     let popover = gtk::PopoverMenu::from_model(Some(&menu));
-    popover.set_parent(&ui.window);
+    popover.set_parent(parent);
     popover.set_has_arrow(false);
     // GTK requires unparenting before the widget is dropped.
     popover.connect_closed(|popover| popover.unparent());
+    // The menu is ~560 px tall (24 compact rows + 8 separators, see the
+    // `popover` rules in devcpp-dark.css); an editor view shorter than that
+    // would clip its tail, so the anchor slides up until the menu fits.
+    const MENU_HEIGHT: f64 = 560.0;
+    let avail = parent.height() as f64;
+    let y = if avail > MENU_HEIGHT + 16.0 {
+        y.clamp(8.0, avail - MENU_HEIGHT)
+    } else {
+        8.0
+    };
     popover.set_pointing_to(Some(&gdk::Rectangle::new(
         x.max(0.0) as i32,
-        y.max(0.0) as i32,
+        y as i32,
         1,
         1,
     )));
@@ -4624,6 +4744,180 @@ fn close_tab(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, page: u32) {
         // An empty window must not disappear with the tab.
         open_new_editor(ui, state);
     }
+}
+
+/// Context menu: close every tab but the current one (`Close All Except
+/// This`), confirming modified buffers one at a time like [`close_tab`].
+fn close_all_except(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
+    let Some(current) = ui.notebook.current_page() else {
+        return;
+    };
+    // From the end, so closing a page never shifts the one being kept.
+    let mut page = ui.notebook.n_pages();
+    while page > 0 {
+        page -= 1;
+        if page != current {
+            close_tab(ui, state, page);
+        }
+    }
+}
+
+/// Context menu: reveal the current file's folder in the file manager, the
+/// original's "Open Containing Folder".
+fn open_containing_folder(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
+    let Some(editor) = current_editor(ui, state) else {
+        show_info(&ui.window, "No file", "Open a file first.");
+        return;
+    };
+    let dir = editor.path.borrow().parent().map(Path::to_path_buf);
+    let Some(dir) = dir.filter(|d| d.is_dir()) else {
+        show_info(&ui.window, "No folder", "The file has not been saved yet.");
+        return;
+    };
+    if std::process::Command::new("xdg-open")
+        .arg(&dir)
+        .spawn()
+        .is_err()
+    {
+        panels::show_error(&ui.window, "Cannot open folder", &dir.to_string_lossy());
+    }
+}
+
+/// Context menu: "File Properties" — path, size, modification time and the
+/// document's encoding/EOL record, in a small modal window.
+fn show_file_properties(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
+    let Some(editor) = current_editor(ui, state) else {
+        show_info(&ui.window, "No file", "Open a file first.");
+        return;
+    };
+    let path = editor.path.borrow().clone();
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "untitled".to_string());
+    let meta = std::fs::metadata(&path).ok();
+    let size = meta.as_ref().map_or(0, |m| m.len());
+    let modified = meta
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| {
+            let secs = d.as_secs();
+            // The codebase already shells out to `date`; reuse it instead of
+            // pulling a time crate for one label.
+            std::process::Command::new("date")
+                .args(["-d", &format!("@{secs}"), "+%Y-%m-%d %H:%M"])
+                .output()
+                .ok()
+                .map_or_else(
+                    || format!("@{secs}"),
+                    |o| String::from_utf8_lossy(&o.stdout).trim_end().to_string(),
+                )
+        })
+        .unwrap_or_else(|| "unknown".to_string());
+    let encoding = if *editor.doc_utf8.borrow() {
+        "UTF-8"
+    } else {
+        "ANSI"
+    };
+    let eol = editor.doc_eol.borrow().clone();
+
+    let dialog = gtk::Window::builder()
+        .title("File Properties")
+        .transient_for(&ui.window)
+        .modal(true)
+        .default_width(420)
+        .build();
+    panels::esc_close(&dialog);
+    let root = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(6)
+        .margin_top(16)
+        .margin_bottom(12)
+        .margin_start(16)
+        .margin_end(16)
+        .build();
+    dialog.set_child(Some(&root));
+    for (key, value) in [
+        ("File name:", name.as_str()),
+        ("Full path:", &path.to_string_lossy()),
+        ("Size:", &format!("{size} bytes")),
+        ("Modified:", modified.as_str()),
+        ("Encoding:", encoding),
+        ("Line endings:", eol.as_str()),
+        ("Lines:", &editor.buffer.line_count().to_string()),
+    ] {
+        let row = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(10)
+            .build();
+        let key_label = gtk::Label::new(Some(key));
+        key_label.set_xalign(0.0);
+        key_label.set_width_chars(14);
+        let value_label = gtk::Label::new(Some(value));
+        value_label.set_xalign(0.0);
+        value_label.set_wrap(true);
+        value_label.set_selectable(true);
+        row.append(&key_label);
+        row.append(&value_label);
+        root.append(&row);
+    }
+    let close = gtk::Button::with_label("Close");
+    let dialog_close = dialog.clone();
+    close.connect_clicked(move |_| dialog_close.close());
+    root.append(&close);
+    dialog.present();
+}
+
+/// Right-click on an output panel: Dev-C++'s `MessagePopup` — copy the whole
+/// log or clear it. Installed for Compiler Output, Compile Log and Console.
+fn install_message_popup(panel: &Rc<OutputPanel>) {
+    let view = panel.view.clone();
+    let controller = gtk::GestureClick::new();
+    controller.set_button(gdk::BUTTON_SECONDARY);
+    let panel_click = Rc::clone(panel);
+    controller.connect_pressed(move |gesture, _, x, y| {
+        show_message_popup(&panel_click, x, y);
+        gesture.set_state(gtk::EventSequenceState::Claimed);
+    });
+    view.add_controller(controller);
+}
+
+/// The `MessagePopup` popover itself, anchored at the click position.
+fn show_message_popup(panel: &Rc<OutputPanel>, x: f64, y: f64) {
+    let popover = gtk::Popover::new();
+    let box_ = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(4)
+        .margin_top(8)
+        .margin_bottom(8)
+        .margin_start(8)
+        .margin_end(8)
+        .build();
+    let copy_all = gtk::Button::with_label("Copy All");
+    let panel_copy = Rc::clone(panel);
+    copy_all.connect_clicked(move |_| {
+        let buffer = panel_copy.view.buffer();
+        let (start, end) = buffer.bounds();
+        buffer.select_range(&start, &end);
+        let clipboard = panel_copy.view.clipboard();
+        buffer.copy_clipboard(&clipboard);
+    });
+    let clear = gtk::Button::with_label("Clear");
+    let panel_clear = Rc::clone(panel);
+    clear.connect_clicked(move |_| panel_clear.clear());
+    box_.append(&copy_all);
+    box_.append(&clear);
+    popover.set_child(Some(&box_));
+    popover.set_parent(&panel.view);
+    popover.connect_closed(|popover| popover.unparent());
+    popover.set_pointing_to(Some(&gdk::Rectangle::new(
+        x.max(0.0) as i32,
+        y.max(0.0) as i32,
+        1,
+        1,
+    )));
+    popover.popup();
 }
 
 /// Shows the editor configuration dialog (Dev-C++'s Editor Options).

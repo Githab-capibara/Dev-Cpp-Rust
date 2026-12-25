@@ -27,6 +27,17 @@
   байтам), а живое поле статус-бара показывает «UTF-8 · CRLF»-стиль
   (`Ui::enc_field`, обновляется с Sel/Lines/Length). +4 теста
   (`tests/encoding.rs`). ADR-26.
+- **Контекстные меню паритета.** EditorPopup расширен до 24 пунктов +
+  подменю (Undo/Redo, буферный набор, Go to Line/Function, Complete,
+  закладки 0–9, breakpoint, To-Do, сборка, Insert Snippet, Close /
+  Close All Except This / Open Containing Folder / File Properties…);
+  жест переехал с окна на вид редактора, якорь клампится по высоте вида.
+  MessagePopup (Copy All/Clear) — на Compiler Output, Compile Log и
+  Console. Новые экшены `close-all-except-this`, `open-containing-folder`,
+  `file-properties` (диалог: путь, размер, дата через `date -d`,
+  кодировка/EOL, строки). Строки popover-меню компактизированы CSS-ом
+  (~21 px, паритет с VCL и вписывание в вид). Dev-хук
+  `DEVCP_CONTEXT_MENU=1|panel`. ADR-27.
 - **Мастер New Project: список шаблонов и переключатель языка.** Список
   `ListBox` с именами и описаниями шаблонов, радио C++/C project с
   синхронизацией с шаблоном, чекбокс «Make default language» (пишет

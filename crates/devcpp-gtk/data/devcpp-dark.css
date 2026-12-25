@@ -266,3 +266,17 @@ window dialog {
 window.background.csd {
   /* dialog title bars follow the chrome */
 }
+/* --- Menus --------------------------------------------------------------- */
+/* VCL popup rows are ~20 px tall; GTK's default 28 px would push a 30-row
+   EditorPopup past the editor view, so menu rows stay compact. */
+popover modelbutton,
+popover menuitem {
+  min-height: 0;
+  padding-top: 2px;
+  padding-bottom: 2px;
+}
+
+popover separator {
+  margin-top: 3px;
+  margin-bottom: 3px;
+}
