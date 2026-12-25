@@ -295,7 +295,7 @@ fn build_ui(app: &gtk::Application) {
     let sel_field = field("Sel: 0", 72);
     let lines_field = field("Lines: 1", 80);
     let length_field = field("Length: 0", 92);
-    let enc_field = field("UTF-8", 64);
+    let enc_field = field("UTF-8", 110);
     let cursor_field = gtk::Label::new(None);
     cursor_field.set_xalign(1.0);
     cursor_field.set_margin_end(6);
@@ -366,6 +366,7 @@ fn build_ui(app: &gtk::Application) {
         sel_field,
         lines_field,
         length_field,
+        enc_field,
         compile_progress,
         profile_output: RefCell::new(String::new()),
         welcome_page: RefCell::new(None),
@@ -504,6 +505,8 @@ pub(crate) struct Ui {
     lines_field: gtk::Label,
     /// `Length: N`, the character count of the current file.
     length_field: gtk::Label,
+    /// `<encoding> · <EOL>` of the current document, e.g. `UTF-8 · CRLF`.
+    enc_field: gtk::Label,
     /// `pbCompilation`: pulses while a build job runs.
     compile_progress: gtk::ProgressBar,
     /// Last `gprof` report, shown by the Profiling Info button.
@@ -1332,6 +1335,12 @@ fn install_actions(app: &gtk::Application, ui: &Rc<Ui>, state: &Rc<RefCell<AppSt
             let _ = state_v.borrow().config.save();
             for editor in state_v.borrow().editors.clone() {
                 editor.apply_editor_config(&cfg);
+                // The encoding option re-labels open documents too: their next
+                // save encodes with the new choice, like the original's check
+                // box applying to the current file.
+                if name_owned == "toggle-utf8" {
+                    editor.doc_utf8.replace(next);
+                }
             }
             let _ = ui_v;
         });
@@ -2158,6 +2167,7 @@ fn attach_cursor_field(editor: &Rc<Editor>, ui: &Rc<Ui>) {
     let sel_field = ui.sel_field.clone();
     let lines_field = ui.lines_field.clone();
     let length_field = ui.length_field.clone();
+    let enc_field = ui.enc_field.clone();
     // Paint the position before the first caret move, otherwise a freshly
     // opened tab shows an empty field until the user types.
     let (line, column) = (editor.cursor_line(), editor.cursor_column());
@@ -2177,6 +2187,15 @@ fn attach_cursor_field(editor: &Rc<Editor>, ui: &Rc<Ui>) {
                 0
             };
             sel_field.set_text(&format!("Sel: {sel}"));
+            enc_field.set_text(&format!(
+                "{} · {}",
+                if *editor.doc_utf8.borrow() {
+                    "UTF-8"
+                } else {
+                    "ANSI"
+                },
+                editor.doc_eol.borrow()
+            ));
         }
     };
     update(line, column);
@@ -2187,10 +2206,16 @@ fn attach_cursor_field(editor: &Rc<Editor>, ui: &Rc<Ui>) {
 fn open_file(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, path: &Path) {
     crate::welcome::dismiss(ui);
     let index = Rc::clone(&state.borrow().index);
+    let cfg = state.borrow().config.editor.clone();
     let editor = Editor::new(path, index);
+    // The `utf8` option decides how the file is decoded; a document already
+    // loaded as UTF-8 is re-read when the option is off.
+    if !cfg.utf8 {
+        editor.doc_utf8.replace(false);
+        editor.load();
+    }
     attach_cursor_field(&editor, ui);
     editor.apply_language();
-    let cfg = state.borrow().config.editor.clone();
     editor.apply_editor_config(&cfg);
     // A file already open in another tab is focused instead of duplicated.
     let existing = {
@@ -2227,6 +2252,7 @@ fn open_new_editor(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     {
         let cfg = state.borrow().config.editor.clone();
         editor.apply_editor_config(&cfg);
+        editor.doc_utf8.replace(cfg.utf8);
     }
     let page = ui.notebook.append_page(
         &editor.widget,

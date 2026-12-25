@@ -71,6 +71,11 @@ pub struct Editor {
     pub path: RefCell<PathBuf>,
     /// Whether the buffer has unsaved changes.
     pub modified: RefCell<bool>,
+    /// Encoding recorded for the document on load: `true` is UTF-8, `false`
+    /// is the ANSI (Latin-1) fallback the `utf8` editor option selects.
+    pub doc_utf8: RefCell<bool>,
+    /// Line-ending style recorded on load: `"LF"` or `"CRLF"`.
+    pub doc_eol: RefCell<String>,
     /// Text last written to disk; undo back to this state is clean.
     saved_text: RefCell<String>,
     /// The completion popup.
@@ -223,6 +228,8 @@ impl Editor {
             buffer,
             path: RefCell::new(path.to_path_buf()),
             modified: RefCell::new(false),
+            doc_utf8: RefCell::new(true),
+            doc_eol: RefCell::new("LF".to_string()),
             saved_text: RefCell::new(String::new()),
             completion,
             completion_list,
@@ -280,7 +287,14 @@ impl Editor {
     /// Reads the file into the buffer.
     pub fn load(&self) {
         let path = self.path.borrow().clone();
-        if let Ok(text) = std::fs::read_to_string(&path) {
+        if let Ok(bytes) = std::fs::read(&path) {
+            let text = decode_doc(&bytes, *self.doc_utf8.borrow());
+            let eol = if bytes.windows(2).any(|pair| pair == b"\r\n") {
+                "CRLF"
+            } else {
+                "LF"
+            };
+            self.doc_eol.replace(eol.to_string());
             self.buffer.set_text(&text);
             self.modified.replace(false);
             self.saved_text.replace(text.clone());
@@ -299,7 +313,7 @@ impl Editor {
             text = trim_trailing_whitespace(&text);
         }
         self.write_backup(&path)?;
-        std::fs::write(&path, &text)?;
+        std::fs::write(&path, encode_doc(&text, *self.doc_utf8.borrow()))?;
         self.modified.replace(false);
         self.saved_text.replace(text.clone());
         self.last_sample.replace(text);
@@ -316,7 +330,7 @@ impl Editor {
             text = trim_trailing_whitespace(&text);
         }
         self.write_backup(path)?;
-        std::fs::write(path, &text)?;
+        std::fs::write(path, encode_doc(&text, *self.doc_utf8.borrow()))?;
         self.modified.replace(false);
         self.saved_text.replace(text.clone());
         self.last_sample.replace(text);
@@ -1744,6 +1758,30 @@ fn buffer_text(buffer: &sourceview::Buffer) -> String {
     buffer
         .text(&buffer.start_iter(), &buffer.end_iter(), false)
         .to_string()
+}
+
+/// Decodes file bytes for the buffer: UTF-8 (lossy) or, with the `utf8`
+/// editor option off, the Latin-1 ANSI fallback the original Dev-C++ picks
+/// from the system code page.
+fn decode_doc(bytes: &[u8], utf8: bool) -> String {
+    if utf8 {
+        String::from_utf8_lossy(bytes).into_owned()
+    } else {
+        bytes.iter().map(|&byte| char::from(byte)).collect()
+    }
+}
+
+/// Encodes buffer text for disk, mirroring [`decode_doc`]; characters the
+/// Latin-1 fallback cannot map become `?`, like the original's code-page
+/// conversion of unmappable glyphs.
+fn encode_doc(text: &str, utf8: bool) -> Vec<u8> {
+    if utf8 {
+        text.as_bytes().to_vec()
+    } else {
+        text.chars()
+            .map(|c| if u32::from(c) <= 0xFF { c as u8 } else { b'?' })
+            .collect()
+    }
 }
 
 /// Splits a line into its body and its trailing newline, if any.
