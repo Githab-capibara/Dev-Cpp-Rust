@@ -137,10 +137,28 @@ pub enum DebugEvent {
     Stack(Vec<StackFrame>),
     /// The current frame's variables.
     Variables(Vec<Variable>),
+    /// The register names from `-data-list-register-names`.
+    RegisterNames(Vec<String>),
+    /// The register values (number, value) for the current frame.
+    RegisterValues(Vec<(String, String)>),
+    /// The disassembly around the program counter.
+    Disassembly(Vec<AsmLine>),
     /// The breakpoint list changed.
     Breakpoints(Vec<Breakpoint>),
     /// A protocol error occurred.
     Error(String),
+}
+
+/// One disassembled instruction, from a `-data-disassemble` `asm_values`
+/// entry: the CPU window shows the address and the mnemonic together.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AsmLine {
+    /// The instruction address, e.g. `0x401136`.
+    pub addr: String,
+    /// The enclosing function name, empty when GDB has none.
+    pub func: String,
+    /// The instruction mnemonic and operands.
+    pub inst: String,
 }
 
 /// A GDB/MI session.
@@ -517,6 +535,26 @@ impl Debugger {
         Ok(())
     }
 
+    /// Steps into the next machine instruction (`stepi`), for the CPU window.
+    ///
+    /// # Errors
+    /// Returns an error when GDB rejects the command.
+    pub fn step_instruction(&self) -> Result<(), DebugError> {
+        self.set_state(DebugState::Running);
+        self.send("-exec-step-instruction")?;
+        Ok(())
+    }
+
+    /// Steps over the next machine instruction (`nexti`), for the CPU window.
+    ///
+    /// # Errors
+    /// Returns an error when GDB rejects the command.
+    pub fn next_instruction(&self) -> Result<(), DebugError> {
+        self.set_state(DebugState::Running);
+        self.send("-exec-next-instruction")?;
+        Ok(())
+    }
+
     /// Runs until the current function returns.
     ///
     /// # Errors
@@ -582,8 +620,9 @@ impl Debugger {
     /// Returns an error when GDB rejects the command.
     pub fn refresh_registers(&self) -> Result<(), DebugError> {
         self.send("-data-list-register-names")?;
-        let level = *self.frame.lock().unwrap();
-        self.send(&format!("-data-list-register-values --frame {level} x"))?;
+        // GDB rejects `--frame` without `--thread`; the current frame is
+        // what the CPU window shows anyway.
+        self.send("-data-list-register-values x")?;
         Ok(())
     }
 
@@ -592,16 +631,21 @@ impl Debugger {
     /// # Errors
     /// Returns an error when GDB rejects the command.
     pub fn refresh_register_values(&self) -> Result<(), DebugError> {
-        let level = *self.frame.lock().unwrap();
-        self.send(&format!("-data-list-register-values --frame {level} x"))
+        self.send("-data-list-register-values x")
     }
 
     /// Requests the disassembly around the current program counter.
     ///
+    /// `count` is the number of instructions to show; GDB's address range is
+    /// in bytes, so each instruction gets a generous 16-byte slot. The
+    /// trailing `-- 0` is the disassembly *mode* (0 = plain AT&T), not a
+    /// line count — GDB rejects anything outside 0–5 there.
+    ///
     /// # Errors
     /// Returns an error when GDB rejects the command.
     pub fn disassemble(&self, count: u32) -> Result<(), DebugError> {
-        self.send(&format!("-data-disassemble -n {count} -- 7"))
+        let end = count.saturating_mul(16);
+        self.send(&format!("-data-disassemble -s $pc -e $pc+{end} -- 0"))
     }
 
     /// Selects a stack frame.
@@ -774,6 +818,46 @@ fn handle_record(
                 let vars: Vec<Variable> = list.iter().filter_map(parse_variable).collect();
                 *variables.lock().unwrap() = vars.clone();
                 let _ = tx.send(DebugEvent::Variables(vars));
+            }
+            if let Some(list) = record.get("register-names").and_then(Value::as_list) {
+                let names: Vec<String> = list
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(String::from)
+                    .collect();
+                let _ = tx.send(DebugEvent::RegisterNames(names));
+            }
+            if let Some(list) = record.get("register-values").and_then(Value::as_list) {
+                let values: Vec<(String, String)> = list
+                    .iter()
+                    .filter_map(|v| {
+                        let number = v.get("number")?.as_str()?.to_string();
+                        let value = v.get("value")?.as_str()?.to_string();
+                        Some((number, value))
+                    })
+                    .collect();
+                let _ = tx.send(DebugEvent::RegisterValues(values));
+            }
+            if let Some(list) = record
+                .get("asm_insns")
+                .or_else(|| record.get("asm_values"))
+                .and_then(Value::as_list)
+            {
+                let lines: Vec<AsmLine> = list
+                    .iter()
+                    .filter_map(|v| {
+                        let addr = v.get("address")?.as_str()?.to_string();
+                        let inst = v.get("inst")?.as_str()?.to_string();
+                        let func = v
+                            .get("func-name")
+                            .or_else(|| v.get("func"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        Some(AsmLine { addr, func, inst })
+                    })
+                    .collect();
+                let _ = tx.send(DebugEvent::Disassembly(lines));
             }
             if record.get("stack").is_some() || record.get("variables").is_some() {
                 *state.lock().unwrap() = DebugState::Stopped;
@@ -975,6 +1059,74 @@ mod tests {
             }
         }
         assert!(stopped, "expected the program to stop at the breakpoint");
+        dbg.kill().expect("kill");
+    }
+
+    #[test]
+    fn reports_registers_and_disassembly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("main.c");
+        std::fs::write(&src, "int main(){int a=1; a=2; return a;}\n").expect("write");
+        let exe = dir.path().join("a.out");
+        assert!(Command::new("gcc")
+            .arg("-g")
+            .arg(&src)
+            .arg("-o")
+            .arg(&exe)
+            .status()
+            .expect("compile")
+            .success());
+
+        let dbg = Debugger::start("gdb").expect("start gdb");
+        dbg.load_program(&exe).expect("load");
+        dbg.set_breakpoint(&src, 1).expect("breakpoint");
+        dbg.run().expect("run");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut stopped = false;
+        while std::time::Instant::now() < deadline {
+            match dbg.recv_timeout(std::time::Duration::from_millis(500)) {
+                Ok(Some(DebugEvent::State(DebugState::Stopped))) => {
+                    stopped = true;
+                    break;
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(stopped);
+
+        // The CPU window asks for both; GDB answers with two `^done` records.
+        dbg.refresh_registers().expect("refresh registers");
+        dbg.disassemble(16).expect("disassemble");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut names = 0;
+        let mut values = 0;
+        let mut asm = 0;
+        while std::time::Instant::now() < deadline && asm == 0 {
+            match dbg.recv_timeout(std::time::Duration::from_millis(500)) {
+                Ok(Some(DebugEvent::RegisterNames(list))) => names = list.len(),
+                Ok(Some(DebugEvent::RegisterValues(list))) => values = list.len(),
+                Ok(Some(DebugEvent::Disassembly(list))) => {
+                    assert!(!list.is_empty(), "disassembly came back empty");
+                    assert!(
+                        list[0].addr.starts_with("0x"),
+                        "unexpected addr: {}",
+                        list[0].addr
+                    );
+                    assert!(!list[0].inst.is_empty());
+                    asm = list.len();
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(names > 0, "no register names");
+        assert!(values > 0, "no register values");
+        assert!(asm > 0, "no disassembly");
         dbg.kill().expect("kill");
     }
 

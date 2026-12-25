@@ -14,7 +14,9 @@
 mod app;
 mod bookmark_gutter;
 mod compiler_options_dialog;
+mod cpu;
 mod editor;
+mod i18n;
 mod panels;
 mod project_options;
 mod theme;

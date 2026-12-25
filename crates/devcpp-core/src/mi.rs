@@ -329,6 +329,26 @@ mod tests {
     }
 
     #[test]
+    fn parses_register_values_with_nested_braces() {
+        // Real GDB output: vector register values contain `{...}` and `=`
+        // inside the quoted string; the scanner must not mistake them for
+        // structure.
+        let line = "^done,register-values=[{number=\"0\",value=\"0x7ffff7e20de8\"},\
+                    {number=\"40\",value=\"{v8_bfloat16 = {0x0, 0x0}, uint128 = 0x0}\"}]";
+        let r = parse(line).expect("record");
+        let list = r
+            .get("register-values")
+            .expect("list")
+            .as_list()
+            .expect("list");
+        assert_eq!(list.len(), 2);
+        let first = list[0].get("value").and_then(Value::as_str);
+        assert_eq!(first, Some("0x7ffff7e20de8"));
+        let second = list[1].get("value").and_then(Value::as_str);
+        assert_eq!(second, Some("{v8_bfloat16 = {0x0, 0x0}, uint128 = 0x0}"));
+    }
+
+    #[test]
     fn parses_breakpoint_created() {
         let r = parse("=breakpoint-created,bkpt={number=\"1\",file=\"main.c\",line=\"3\"}")
             .expect("record");

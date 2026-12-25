@@ -10,13 +10,14 @@ use sourceview::prelude::*;
 
 use devcpp_core::build::{self, BuildJob, BuildMessage, RunMode};
 use devcpp_core::config::Config;
-use devcpp_core::debugger::Debugger;
+use devcpp_core::debugger::{DebugEvent, DebugState, Debugger};
 use devcpp_core::project::{Project, Unit};
 use devcpp_core::symbols::SymbolIndex;
 use devcpp_core::templates;
 use devcpp_core::toolchain::Toolchain;
 
 use crate::compiler_options_dialog::show_compiler_options;
+use crate::cpu;
 use crate::editor::Editor;
 use crate::panels::{
     self, ClassPanel, DebugPanel, FindResultsPanel, OutputPanel, ProjectPanel, TodoPanel,
@@ -39,6 +40,8 @@ pub(crate) struct AppState {
     build_job: Option<BuildJob>,
     /// The active GDB session.
     debugger: Option<Debugger>,
+    /// The CPU window, when opened from the Debug menu.
+    cpu: Option<cpu::CpuWindow>,
     /// User configuration.
     pub(crate) config: Config,
     /// The detected toolchain. Programs overrides land here so launch paths
@@ -175,6 +178,7 @@ fn build_ui(app: &gtk::Application) {
         index: Rc::new(RefCell::new(SymbolIndex::default())),
         build_job: None,
         debugger: None,
+        cpu: None,
         config,
         toolchain,
     }));
@@ -428,15 +432,27 @@ fn build_ui(app: &gtk::Application) {
     // without a pointer — Hyprland has no click injection and GTK 4.24 does
     // not export window actions over D-Bus in this environment. A `::n`
     // suffix feeds the action an i32 parameter, as the bookmark slots need.
+    // Comma-separated names activate in order, which lets one launch open a
+    // window *and* drive it (e.g. `cpu-window,debug`).
     if let Ok(action) = std::env::var("DEVCP_OPEN_ACTION") {
-        if !action.is_empty() {
-            let (name, parameter) = match action.split_once("::") {
+        for (order, name) in action.split(',').enumerate() {
+            if name.is_empty() {
+                continue;
+            }
+            let (name, parameter) = match name.split_once("::") {
                 Some((name, parameter)) => (name.to_string(), parameter),
-                None => (action.as_str().to_string(), ""),
+                None => (name.to_string(), ""),
             };
             let value = parameter.parse::<i32>().ok().map(glib::Variant::from);
             let window = ui.window.clone();
-            glib::timeout_add_local_once(std::time::Duration::from_millis(400), move || {
+            // Step interval; verification scripts widen it (`DEVCP_HOOK_STEP_MS`)
+            // so they can type into a dialog the chain opened mid-way.
+            let step_ms: u64 = std::env::var("DEVCP_HOOK_STEP_MS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(400);
+            let delay = std::time::Duration::from_millis(step_ms * (order as u64 + 1));
+            glib::timeout_add_local_once(delay, move || {
                 gtk::prelude::WidgetExt::activate_action(
                     &window,
                     &format!("win.{name}"),
@@ -713,8 +729,8 @@ fn install_actions(app: &gtk::Application, ui: &Rc<Ui>, state: &Rc<RefCell<AppSt
     );
 
     // File → Printer Setup. GTK4 has no standalone printer-properties dialog
-    // (the print dialog's Properties button covers it), so this runs the same
-    // print dialog — a documented deviation from `TPrinterSetup`.
+    // (the print dialog's Properties button covers it), so this opens the
+    // same print preview — a documented deviation from `TPrinterSetup`.
     let ui_setup = ui.clone();
     let state_setup = state.clone();
     add(
@@ -1203,6 +1219,20 @@ fn install_actions(app: &gtk::Application, ui: &Rc<Ui>, state: &Rc<RefCell<AppSt
                 let _ = debugger.next();
             }
         }),
+    );
+
+    let ui_cpu = ui.clone();
+    let state_cpu = state.clone();
+    add(
+        "cpu-window",
+        Box::new(move || open_cpu_window(&ui_cpu, &state_cpu)),
+    );
+
+    let ui_attach = ui.clone();
+    let state_attach = state.clone();
+    add(
+        "attach",
+        Box::new(move || attach_process_dialog(&ui_attach, &state_attach)),
     );
 
     // --- Edit menu line operations (Dev-C++ `actDuplicateLine` etc.) -------
@@ -1903,6 +1933,7 @@ fn install_menu(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     // --- Debug -------------------------------------------------------------
     let debug_menu = gio::Menu::new();
     debug_menu.append(Some("_Debug"), Some("win.debug"));
+    debug_menu.append(Some("_Attach to Process…"), Some("win.attach"));
     debug_menu.append_item(&gio::MenuItem::new(None, Some("separator")));
     debug_menu.append(Some("_Run"), Some("win.debug-run"));
     debug_menu.append(Some("_Continue"), Some("win.debug-continue"));
@@ -1911,6 +1942,7 @@ fn install_menu(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     debug_menu.append(Some("_Finish"), Some("win.debug-finish"));
     debug_menu.append(Some("Sto_p"), Some("win.debug-stop"));
     debug_menu.append_item(&gio::MenuItem::new(None, Some("separator")));
+    debug_menu.append(Some("_CPU Window…"), Some("win.cpu-window"));
     debug_menu.append(Some("Toggle _Breakpoint"), Some("win.toggle-breakpoint"));
     debug_menu.append(Some("_Watch Variable…"), Some("win.add-watch"));
     debug_menu.append(Some("_Evaluate…"), Some("win.evaluate"));
@@ -2568,6 +2600,20 @@ fn poll_debugger(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
         };
         for event in &events {
             ui_clone.debug_panel.handle_event(event);
+            // The CPU window mirrors registers/disassembly events; on every
+            // stop it asks for a fresh snapshot, like Dev-C++ does.
+            if let Some(cpu) = state_clone.borrow().cpu.as_ref() {
+                cpu.handle_event(event);
+            }
+            if matches!(event, DebugEvent::State(DebugState::Stopped)) {
+                let app_state = state_clone.borrow();
+                if app_state.cpu.is_some() {
+                    if let Some(debugger) = app_state.debugger.as_ref() {
+                        let _ = debugger.refresh_registers();
+                        let _ = debugger.disassemble(32);
+                    }
+                }
+            }
         }
         glib::ControlFlow::Continue
     });
@@ -2685,6 +2731,121 @@ fn debug_project_now(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
         }
         Err(message) => panels::show_error(&ui.window, "Cannot start the debugger", &message),
     }
+}
+
+/// Opens (or re-focuses) the CPU window. The toolbar buttons call back into
+/// the session held in `state`; the window itself never touches GDB.
+fn open_cpu_window(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
+    let mut app = state.borrow_mut();
+    if app.cpu.is_none() {
+        let step: Rc<dyn Fn(bool)> = {
+            let state_step = Rc::clone(state);
+            Rc::new(move |over: bool| {
+                if let Some(debugger) = state_step.borrow().debugger.as_ref() {
+                    let _ = if over {
+                        debugger.next_instruction()
+                    } else {
+                        debugger.step_instruction()
+                    };
+                }
+            })
+        };
+        let refresh: Rc<dyn Fn()> = {
+            let state_refresh = Rc::clone(state);
+            Rc::new(move || {
+                if let Some(debugger) = state_refresh.borrow().debugger.as_ref() {
+                    let _ = debugger.refresh_registers();
+                    let _ = debugger.disassemble(32);
+                }
+            })
+        };
+        app.cpu = Some(cpu::CpuWindow::new(&ui.window, step, refresh));
+    }
+    if let Some(window) = app.cpu.as_ref() {
+        window.show();
+    }
+}
+
+/// Attaches GDB to a running process by PID (report P2: Attach to Process).
+/// Dev-C++ has no GUI for this; the clone offers the minimal PID dialog.
+fn attach_process_dialog(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
+    let dialog = gtk::Window::builder()
+        .title("Attach to Process")
+        .transient_for(&ui.window)
+        .modal(true)
+        .resizable(false)
+        .default_width(380)
+        .build();
+    let grid = gtk::Grid::new();
+    grid.set_margin_start(12);
+    grid.set_margin_end(12);
+    grid.set_margin_top(12);
+    grid.set_margin_bottom(12);
+    grid.set_row_spacing(6);
+    grid.set_column_spacing(8);
+    let label = gtk::Label::builder()
+        .label("Process ID:")
+        .halign(gtk::Align::Start)
+        .xalign(0.0)
+        .build();
+    grid.attach(&label, 0, 0, 1, 1);
+    let entry = gtk::Entry::new();
+    entry.set_width_chars(12);
+    entry.set_activates_default(true);
+    grid.attach(&entry, 1, 0, 1, 1);
+    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    buttons.set_halign(gtk::Align::End);
+    let cancel = gtk::Button::with_label("Cancel");
+    let attach_button = gtk::Button::with_label("Attach");
+    attach_button.add_css_class("suggested-action");
+    buttons.append(&cancel);
+    buttons.append(&attach_button);
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    root.append(&grid);
+    root.append(&buttons);
+    dialog.set_child(Some(&root));
+
+    let dialog_cancel = dialog.clone();
+    cancel.connect_clicked(move |_| dialog_cancel.close());
+    let entry_attach = entry.clone();
+    let dialog_attach = dialog.clone();
+    let ui_attach = Rc::clone(ui);
+    let state_attach = Rc::clone(state);
+    attach_button.connect_clicked(move |_| {
+        let pid: u32 = match entry_attach.text().trim().parse() {
+            Ok(pid) => pid,
+            Err(_) => {
+                panels::show_error(
+                    &ui_attach.window,
+                    "Attach to Process",
+                    "Enter a numeric PID.",
+                );
+                return;
+            }
+        };
+        let gdb = state_attach.borrow().toolchain.debugger.command.clone();
+        match Debugger::start(&gdb) {
+            Ok(debugger) => {
+                if let Err(e) = debugger.attach(pid) {
+                    panels::show_error(&ui_attach.window, "Attach failed", &e.to_string());
+                    return;
+                }
+                ui_attach
+                    .debug_panel
+                    .append(&format!("Attached to process {pid}"));
+                state_attach.borrow_mut().debugger = Some(debugger);
+                poll_debugger(&ui_attach, &state_attach);
+                panels::set_status(&ui_attach.statusbar, &format!("Attached to PID {pid}"));
+                dialog_attach.close();
+            }
+            Err(e) => panels::show_error(
+                &ui_attach.window,
+                "Cannot start the debugger",
+                &e.to_string(),
+            ),
+        }
+    });
+    dialog.present();
 }
 
 fn toggle_breakpoint(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
@@ -4087,9 +4248,135 @@ fn header_source_counterpart(path: &Path) -> Option<PathBuf> {
 }
 
 /// Prints the active editor with GTK's print dialog.
+/// A4 portrait geometry in PostScript points, with the 0.78″ margins Dev-C++
+/// prints with; the preview scales the page to the drawing area's width.
+const PREVIEW_PAGE_W: f64 = 595.0;
+const PREVIEW_PAGE_H: f64 = 842.0;
+const PREVIEW_MARGIN: f64 = 56.0;
+const PREVIEW_LINE_H: f64 = 14.0;
+const PREVIEW_FONT_PT: f64 = 11.0;
+
+/// File → Print: Dev-C++'s `TPrintForm` — a preview window with page
+/// navigation and a Print button, instead of the bare GTK print dialog.
 fn print_active_editor(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     let Some(editor) = current_editor(ui, state) else {
         panels::show_info(&ui.window, "No editor", "Open a source file first.");
+        return;
+    };
+    let lines: Vec<String> = editor.text().lines().map(str::to_string).collect();
+    let per_page = ((PREVIEW_PAGE_H - 2.0 * PREVIEW_MARGIN) / PREVIEW_LINE_H) as usize;
+    let pages = lines.len().div_ceil(per_page).max(1);
+    let page = Rc::new(RefCell::new(0usize));
+
+    let window = gtk::Window::builder()
+        .title("Print Preview")
+        .transient_for(&ui.window)
+        .default_width(640)
+        .default_height(760)
+        .build();
+
+    let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    toolbar.set_margin_start(8);
+    toolbar.set_margin_end(8);
+    toolbar.set_margin_top(6);
+    toolbar.set_margin_bottom(6);
+    let print_button = gtk::Button::with_label("Print");
+    print_button.add_css_class("suggested-action");
+    let prev = gtk::Button::with_label("◀");
+    let next = gtk::Button::with_label("▶");
+    let page_label = gtk::Label::new(Some(&format!("Page 1 / {pages}")));
+    toolbar.append(&print_button);
+    toolbar.append(&gtk::Separator::new(gtk::Orientation::Vertical));
+    toolbar.append(&prev);
+    toolbar.append(&page_label);
+    toolbar.append(&next);
+
+    let area = gtk::DrawingArea::new();
+    area.set_vexpand(true);
+    area.set_draw_func({
+        let lines = lines.clone();
+        let page = Rc::clone(&page);
+        move |_, cr, width, height| {
+            let width = width as f64;
+            let height = height as f64;
+            let scale = width / PREVIEW_PAGE_W;
+            let page_h = PREVIEW_PAGE_H * scale;
+            let left = (width - PREVIEW_PAGE_W * scale).max(0.0) / 2.0;
+            let top = (height - page_h).max(0.0) / 2.0;
+            // Backdrop, page sheet, border.
+            cr.set_source_rgb(0.33, 0.33, 0.35);
+            cr.rectangle(0.0, 0.0, width, height);
+            let _ = cr.fill();
+            cr.set_source_rgb(1.0, 1.0, 1.0);
+            cr.rectangle(left, top, PREVIEW_PAGE_W * scale, page_h);
+            let _ = cr.fill();
+            cr.set_source_rgb(0.55, 0.55, 0.55);
+            cr.set_line_width(1.0);
+            cr.rectangle(left, top, PREVIEW_PAGE_W * scale, page_h);
+            let _ = cr.stroke();
+            // The current page's text, monospace like the editor.
+            let start = *page.borrow() * per_page;
+            let end = (start + per_page).min(lines.len());
+            cr.set_source_rgb(0.08, 0.08, 0.08);
+            cr.select_font_face(
+                "Monospace",
+                cairo::FontSlant::Normal,
+                cairo::FontWeight::Normal,
+            );
+            cr.set_font_size(PREVIEW_FONT_PT * scale);
+            let mut y = top + PREVIEW_MARGIN * scale + PREVIEW_FONT_PT * scale;
+            for line in &lines[start..end] {
+                cr.move_to(left + PREVIEW_MARGIN * scale, y);
+                let _ = cr.show_text(line);
+                y += PREVIEW_LINE_H * scale;
+            }
+        }
+    });
+
+    let redraw: Rc<dyn Fn()> = Rc::new({
+        let area = area.clone();
+        let page_label = page_label.clone();
+        let page = Rc::clone(&page);
+        move || {
+            area.queue_draw();
+            page_label.set_text(&format!("Page {} / {}", *page.borrow() + 1, pages));
+        }
+    });
+    prev.connect_clicked({
+        let page = Rc::clone(&page);
+        let redraw = Rc::clone(&redraw);
+        move |_| {
+            if *page.borrow() > 0 {
+                *page.borrow_mut() -= 1;
+                redraw();
+            }
+        }
+    });
+    next.connect_clicked({
+        let page = Rc::clone(&page);
+        let redraw = Rc::clone(&redraw);
+        move |_| {
+            if *page.borrow() + 1 < pages {
+                *page.borrow_mut() += 1;
+                redraw();
+            }
+        }
+    });
+    let ui_print = Rc::clone(ui);
+    let state_print = Rc::clone(state);
+    print_button.connect_clicked(move |_| run_print_dialog(&ui_print, &state_print));
+
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    root.append(&toolbar);
+    root.append(&area);
+    window.set_child(Some(&root));
+    window.present();
+}
+
+/// Runs the real print operation (the PrintFrm "Print" button and the
+/// pre-preview path share it).
+fn run_print_dialog(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
+    let Some(editor) = current_editor(ui, state) else {
         return;
     };
     let compositor = sourceview::PrintCompositor::from_view(&editor.view);

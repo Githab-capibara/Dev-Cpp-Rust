@@ -5,6 +5,18 @@
 ## [Unreleased]
 
 ### Added
+- **Окно CPU, Attach to Process, PrintFrm с превью и каркас переводов.**
+  Отладка дополнена регистбами и дизассемблером: `DebugEvent::RegisterNames/
+  RegisterValues/Disassembly` (`AsmLine`), `step_instruction`/
+  `next_instruction`, починенный `-data-disassemble` (хвостовой аргумент —
+  режим 0–5, список в `asm_insns`); окно `cpu.rs` (регистры + дизассемблер,
+  кнопки Step Into/Over Instruction и Refresh) перезапрашивается на каждом
+  останове; меню Debug — «CPU Window…» и «Attach to Process…» (диалог PID →
+  `debugger.attach`); File → Print открывает превью-окно (лист A4 на cairo,
+  навигация страницами, Print — общий `PrintOperation`); модуль `i18n`
+  (`t(key)` + каталоги локалей, fallback на ключ). Dev-хук
+  `DEVCP_OPEN_ACTION` принял список через запятую и `DEVCP_HOOK_STEP_MS`.
+  +2 теста (живой gdb + парсер MI). ADR-29.
 - **Нумерованные закладки 0–9: слоты, подменю Toggle/Goto и цифра в
   gutter'е.** Слот едет в имени буферной метки (`BOOKMARK_CATEGORY`),
   stateless-рендерер `bookmark_gutter` красит цифру в левой колонке

@@ -359,6 +359,10 @@ impl DebugPanel {
             DebugEvent::Variables(vars) => self.set_variables(vars),
             DebugEvent::Breakpoints(bps) => self.set_breakpoints(bps),
             DebugEvent::Error(message) => self.append(&format!("error: {message}")),
+            // The CPU window consumes these; the debug log does not.
+            DebugEvent::RegisterNames(_)
+            | DebugEvent::RegisterValues(_)
+            | DebugEvent::Disassembly(_) => {}
             DebugEvent::State(_) | DebugEvent::Exited(_) => {}
         }
     }

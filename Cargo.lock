@@ -222,6 +222,7 @@ name = "devcpp-gtk"
 version = "1.0.0"
 dependencies = [
  "anyhow",
+ "cairo-rs",
  "devcpp-core",
  "gio",
  "glib",
